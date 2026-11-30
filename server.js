@@ -2,7 +2,8 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { fetchRaw, fetchProject, fetchIssue, parseRepo, GitHubError } from './src/github.js';
 import { recommend } from './src/recommend.js';
-import { AgentError, MODELS, EFFORTS, getWork, getRun, listSessions, setFolder, setCheck, confirm, startRun, stopRun } from './src/agent.js';
+import { AgentError, MODELS, EFFORTS, getWork, getRun, listSessions, setFolder, setCheck, confirm, startRun, stopRun, recoverOrphans, shutdown } from './src/agent.js';
+import { getOrchestrator, sendMessage, decideIntent } from './src/orchestrator.js';
 
 const PORT = process.env.PORT ?? 4177;
 const DEFAULT_REPO = process.env.WORKPLACE_REPO ?? 'donghyunwoo1222/project_manager';
@@ -28,8 +29,12 @@ async function post(req, res, url) {
   const b = await readJson(req);
   const stop = /^\/api\/runs\/([\w-]+)\/stop$/.exec(url.pathname);
   if (stop) { stopRun(stop[1]); return send(res, 200, { ok: true }); }
+  // 오케스트레이터 제안의 승인/거부: 사람이 누른 요청만 이 경로로 온다(오케스트레이터에는 도구가 없어 이 API를 부를 수 없다)
+  const intent = /^\/api\/intents\/([\w-]+)\/(approve|reject)$/.exec(url.pathname);
+  if (intent) return send(res, 200, await decideIntent(intent[1], intent[2], b.selected));
   const repo = parseRepo(b.repo);
   if (!repo) return fail(res, 400, 'bad-repo', '저장소 형식이 올바르지 않습니다.');
+  if (url.pathname === '/api/orchestrator/messages') return send(res, 200, await sendMessage({ repo, text: b.text }));
   if (url.pathname === '/api/check' || url.pathname === '/api/confirm') {
     const n = issueNo(b.issue);
     if (!n) return fail(res, 400, 'bad-issue', '이슈 번호가 올바르지 않습니다.');
@@ -47,7 +52,9 @@ async function post(req, res, url) {
   return fail(res, 404, 'not-found', 'not found');
 }
 
-http.createServer(async (req, res) => {
+await recoverOrphans(); // 시작할 때: 이전 서버가 갑자기 꺼지며 남긴 claude 프로세스 정리, 예전 기록의 로그를 파일로 이전
+
+const server = http.createServer(async (req, res) => {
   // DNS rebinding으로 다른 사이트가 내 gh 토큰·로컬 폴더에 접근하지 못하게 Host를 제한한다
   if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.host ?? '')) return fail(res, 403, 'host', 'forbidden');
   const url = new URL(req.url, 'http://localhost');
@@ -58,6 +65,7 @@ http.createServer(async (req, res) => {
     const q = url.searchParams;
 
     if (url.pathname === '/api/sessions') return send(res, 200, await listSessions());
+    if (url.pathname === '/api/orchestrator') return send(res, 200, await getOrchestrator());
     if (url.pathname === '/api/work') { // 이슈별 저장 기록 + 연결된 로컬 폴더
       const repo = parseRepo(q.get('repo'));
       const n = issueNo(q.get('issue'));
@@ -91,4 +99,10 @@ http.createServer(async (req, res) => {
     console.error(e);
     fail(res, 500, 'internal', '서버 내부 오류');
   }
-}).listen(PORT, '127.0.0.1', () => console.log(`Workplace: http://localhost:${PORT}`));
+});
+server.listen(PORT, '127.0.0.1', () => console.log(`Workplace: http://localhost:${PORT}`));
+
+// 끌 때: 띄워 둔 claude를 모두 종료하고 그 실행을 '중지됨'으로 저장한다
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK']) {
+  process.once(sig, async () => { await shutdown().catch(() => {}); process.exit(0); });
+}

@@ -110,6 +110,12 @@ input[type=text], input:not([type]), textarea, select { padding: 7px 10px; borde
 .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: var(--err-bg); color: var(--err); border: 1px solid var(--err); border-radius: 10px; padding: 8px 14px; max-width: 90vw; z-index: 10; }
 h1[tabindex="-1"]:focus { outline: none; }
+.orch-thread { max-height: 380px; overflow: auto; display: flex; flex-direction: column; gap: 12px; margin: 8px 0; padding-right: 4px; }
+.orch .bot-msg .text { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
+.orch .msg.user { max-width: none; }
+.intent { border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px; margin: 8px 0; background: var(--bg); }
+.intent .chk { padding: 6px 0; }
+.orch textarea { width: 100%; resize: vertical; margin-top: 8px; }
 .welcome { padding: 28px 22px; overflow: auto; flex: 1; }
 .welcome .wrap { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 .welcome h1 { font-size: 22px; margin: 0; }
@@ -126,7 +132,7 @@ h1[tabindex="-1"]:focus { outline: none; }
 <body>
 <div class="app">
   <aside class="side" aria-label="작업 목록">
-    <div class="side-head"><b>Workplace</b><button type="button" id="change">저장소</button></div>
+    <div class="side-head"><b>Workplace</b><span><button type="button" id="orchBtn">오케스트레이터</button> <button type="button" id="change">저장소</button></span></div>
     <button class="primary go" id="go" type="button">지금 뭐부터 하면 돼?</button>
     <div id="banner"></div>
     <div id="rec" aria-live="polite"></div>
@@ -290,6 +296,116 @@ async function loadProject() {
   if (!W) renderWelcome();
 }
 
+// ================= 오케스트레이터 (홈): 대화로 현황 판단 -> 분배안 제안 -> 사람이 승인해야만 실행 =================
+S.orch = { messages: [], intents: [], limits: null, model: null, busy: false, deciding: null, draft: '', picked: {}, stick: true, scroll: 0, error: '' };
+
+async function loadOrch() {
+  if (sample) return;
+  try { const d = await api.get('/api/orchestrator'); Object.assign(S.orch, { messages: d.messages, intents: d.intents, limits: d.limits, model: d.model, error: '' }); }
+  catch (e) { S.orch.error = e.message; }
+  if (!W) renderWelcome();
+}
+const orchRepo = () => S.todo?.repo ?? S.project?.repo;
+
+async function orchSend(text) {
+  const o = S.orch;
+  const msg = text.trim();
+  if (!msg || o.busy) return;
+  const repo = orchRepo();
+  if (!repo) return toast('저장소 정보를 아직 읽지 못했습니다. 잠시 뒤 다시 시도하세요.');
+  Object.assign(o, { busy: true, draft: '', stick: true });
+  o.messages.push({ id: 'pending', role: 'user', text: msg, at: new Date().toISOString() });
+  renderWelcome();
+  try { await api.post('/api/orchestrator/messages', { repo, text: msg }); say('오케스트레이터가 답했습니다'); }
+  catch (e) { o.messages = o.messages.filter((m) => m.id !== 'pending'); o.draft = msg; toast(`오케스트레이터 호출에 실패했습니다: ${e.message}`); }
+  o.busy = false;
+  await loadOrch();
+}
+
+async function orchDecide(it, action) {
+  const o = S.orch;
+  const selected = [...(o.picked[it.id] ?? [])];
+  if (action === 'approve' && !selected.length) return toast('승인할 항목을 하나 이상 선택하세요.');
+  o.deciding = it.id;
+  renderWelcome();
+  try {
+    await api.post(`/api/intents/${it.id}/${action}`, action === 'approve' ? { selected } : {});
+    say(action === 'approve' ? '승인했습니다. 선택한 이슈의 계획 실행을 시작했습니다.' : '제안을 거부했습니다.');
+  } catch (e) { toast(`${action === 'approve' ? '승인' : '거부'}하지 못했습니다: ${e.message}`); }
+  o.deciding = null;
+  await Promise.all([loadOrch(), loadSessions()]);
+}
+
+const INTENT_STATUS = { proposed: '승인 대기', applied: '승인됨', rejected: '거부함', approved: '처리 중' };
+function intentCard(it) {
+  const o = S.orch;
+  const proposed = it.status === 'proposed';
+  const picked = (o.picked[it.id] ??= new Set(it.items.map((x) => x.issue)));
+  const rows = it.items.map((x) => {
+    const cb = h('input', { type: 'checkbox', 'data-k': `ix:${it.id}:${x.issue}` });
+    cb.checked = picked.has(x.issue);
+    cb.disabled = !proposed || o.deciding === it.id;
+    cb.addEventListener('change', () => { if (cb.checked) picked.add(x.issue); else picked.delete(x.issue); });
+    return h('label', { class: 'chk' }, cb, h('span', {}, h('b', {}, `#${x.issue} ${x.title}`), h('br'), `${x.model} · ${x.effort} — ${x.reason}`));
+  });
+  const kids = [
+    h('div', {}, h('span', { class: `badge ${proposed ? 'blocked' : it.status === 'applied' ? 'ready' : ''}` }, INTENT_STATUS[it.status] ?? it.status), ' ', h('b', {}, '작업 분배 제안'), h('span', { class: 'muted' }, ` · ${it.repo}`)),
+    it.reason ? h('p', { class: 'muted' }, it.reason) : null,
+    h('div', {}, rows),
+  ];
+  if (proposed) {
+    const ok = h('button', { type: 'button', class: 'primary', 'data-k': `ok:${it.id}` }, '선택 항목 승인 — 계획 만들기 시작');
+    const no = h('button', { type: 'button', 'data-k': `no:${it.id}` }, '거부');
+    ok.disabled = no.disabled = o.deciding === it.id;
+    ok.addEventListener('click', () => orchDecide(it, 'approve'));
+    no.addEventListener('click', () => orchDecide(it, 'reject'));
+    kids.push(h('p', { class: 'muted' }, '승인하기 전에는 아무것도 시작되지 않습니다. 승인하면 선택한 이슈마다 "계획 만들기"(코드를 수정하지 않는 읽기 전용)가 병렬로 시작됩니다.'), h('div', { class: 'actions' }, ok, no));
+  }
+  if (it.results) {
+    kids.push(h('div', {}, it.results.map((r) => {
+      if (!r.runId) return h('p', { class: r.error ? 'err-text' : 'muted' }, `#${r.issue}: ${r.error ?? r.skipped}`);
+      const open = h('button', { type: 'button' }, '열기');
+      open.addEventListener('click', () => openIssue({ repo: it.repo, number: r.issue, title: it.items.find((x) => x.issue === r.issue)?.title ?? `#${r.issue}`, url: `https://github.com/${it.repo}/issues/${r.issue}`, badge: ['', ''], sub: [] }));
+      return h('p', {}, `#${r.issue}: 계획 실행을 시작했습니다 `, open);
+    })));
+  }
+  return h('div', { class: 'intent' }, kids);
+}
+
+function orchCard() {
+  const o = S.orch;
+  const lim = o.limits;
+  const th = h('div', { class: 'orch-thread', role: 'log', 'aria-label': '오케스트레이터 대화', 'aria-live': 'off' });
+  if (!o.messages.length) th.append(h('p', { class: 'muted' }, '예: "지금 상황 어때?", "병렬로 3개 나눠줘". 후보와 순서는 규칙 코드가 정한 대로 따르고, 오케스트레이터는 설명과 분배 제안만 합니다.'));
+  for (const m of o.messages) {
+    if (m.role === 'user') { th.append(h('div', { class: 'msg user' }, h('div', { class: 'bubble' }, h('span', { class: 'sr-only' }, '나: '), m.text))); continue; }
+    const it = o.intents.find((x) => x.id === m.intentId);
+    th.append(h('div', { class: 'bot-msg' },
+      h('div', { class: 'muted' }, `오케스트레이터 · ${m.model?.requested ?? ''} → ${m.model?.actual ?? '확인 불가'}${m.costUsd != null ? ` · 약 $${m.costUsd.toFixed(3)}` : ''}`),
+      h('div', { class: 'text' }, m.text),
+      ...(m.notes ?? []).map((n) => h('p', { class: 'muted' }, n)),
+      it ? intentCard(it) : null));
+  }
+  if (o.busy) th.append(h('p', { class: 'muted', role: 'status' }, '오케스트레이터가 현황을 읽고 답하는 중… (최대 몇십 초)'));
+  th.addEventListener('scroll', () => { o.scroll = th.scrollTop; o.stick = th.scrollHeight - th.scrollTop - th.clientHeight < 40; });
+  setTimeout(() => { th.scrollTop = o.stick ? th.scrollHeight : o.scroll; });
+  const ta = h('textarea', { rows: '2', 'data-k': 'orchTa', 'aria-label': '오케스트레이터에게 보낼 메시지', 'aria-keyshortcuts': 'Control+Enter', placeholder: '오케스트레이터에게 물어보거나 작업 분배를 요청하세요' });
+  ta.value = o.draft;
+  ta.disabled = o.busy;
+  ta.addEventListener('input', () => { o.draft = ta.value; });
+  const send = h('button', { type: 'button', class: 'primary', 'data-k': 'orchSend' }, '보내기');
+  send.disabled = o.busy;
+  send.addEventListener('click', () => orchSend(ta.value));
+  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !o.busy) send.click(); });
+  const chip = (label) => { const b = h('button', { type: 'button' }, label); b.disabled = o.busy; b.addEventListener('click', () => orchSend(label)); return b; };
+  return h('div', { class: 'card-sys orch' }, h('h2', {}, '오케스트레이터'),
+    h('p', { class: 'muted' }, `현황을 보고 작업을 나눠 제안합니다. 승인해야만 실행됩니다. · 모델 ${o.model?.model ?? '-'} · 추론 수준 ${o.model?.effort ?? '-'}`,
+      lim ? ` · 동시 실행 ${lim.running}/${lim.maxParallel} · 오늘 비용 약 $${lim.spentUsd.toFixed(2)} / $${lim.dailyUsd}` : ''),
+    o.error ? h('p', { class: 'err-text' }, `오케스트레이터 정보를 읽지 못했습니다: ${o.error}`) : null,
+    th, h('div', { class: 'actions' }, chip('지금 상황 어때?'), chip('병렬로 시작할 이슈 나눠줘')),
+    ta, h('div', { class: 'actions' }, send, h('span', { class: 'muted' }, 'Ctrl+Enter로 보내기')));
+}
+
 // ================= 빈 화면(홈): 지금 판단할 것 =================
 function renderWelcome() { keepFocus(renderWelcomeInner); }
 function renderWelcomeInner() {
@@ -311,6 +427,7 @@ function renderWelcomeInner() {
     h('h1', { tabindex: '-1', id: 'welcomeH1' }, '지금 판단할 것'),
     need.length ? h('div', { class: 'card-sys warn' }, h('h2', {}, `내가 확인할 것 ${need.length}개`), ...needRows) : h('div', { class: 'card-sys' }, h('h2', {}, '지금 확인할 결과가 없습니다'), h('p', { class: 'muted' }, '왼쪽 "해야 할 일"에서 이슈를 골라 시작하거나, 아래 버튼으로 추천을 받으세요.'), h('div', { class: 'actions' }, pickBtn)),
     q ? questionCard(q) : null,
+    sample ? null : orchCard(),
     h('div', { class: 'card-sys' },
       !p ? h('p', { class: 'muted' }, '프로젝트 정보를 읽는 중…')
         : p.error ? h('p', { class: 'muted' }, `프로젝트 정보를 읽지 못했습니다: ${p.error}`)
@@ -633,6 +750,7 @@ setInterval(loadSessions, 3000);
 
 // ================= 설정 =================
 $('go').addEventListener('click', recommendNow);
+$('orchBtn').addEventListener('click', () => { openWelcome(); document.querySelector('[data-k="orchTa"]')?.focus({ preventScroll: true }); });
 $('change').addEventListener('click', () => { $('settings').open = true; $('repoInput').focus(); $('settings').scrollIntoView({ block: 'nearest' }); });
 $('repoInput').value = store.get();
 $('repoReset').addEventListener('click', () => { store.set(''); location.href = location.pathname; });
@@ -652,7 +770,7 @@ if (sample) $('banner').append(h('div', { class: 'banner' }, `예시 데이터($
 // ================= 시작 =================
 (async () => {
   renderWelcome();
-  await Promise.all([loadSessions(), loadTodo(), loadProject()]);
+  await Promise.all([loadSessions(), loadTodo(), loadProject(), loadOrch()]);
   const m = /^#([\w.-]+\/[\w.-]+)\/(\d+)$/.exec(location.hash); // 새로고침해도 열어 둔 이슈로 돌아온다
   if (m) {
     const all = Object.values(groups()).flat();

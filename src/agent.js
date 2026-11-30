@@ -1,13 +1,13 @@
 // Claude Code CLI(`claude -p`)를 이슈 단위로 실행하고 기록한다. 푸시·PR·머지는 하지 않는다.
 import { spawn, execFile } from 'node:child_process';
-import { mkdir, readFile, writeFile, stat, readdir, rename } from 'node:fs/promises';
+import { stat, readdir } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { checklist } from './lifecycle.js';
 import { fetchBranchPr } from './github.js';
 import { cleanEnv, mask, originRepo, redact, sensitiveChanges, fence } from './safety.js';
+import { DATA, note, getProblems, readJson, serial, atomicWrite, writeJson, appendLog, writeLog, readLog } from './store.js';
 
 export class AgentError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -25,51 +25,74 @@ const DENIED = ['Bash(git push:*)', 'Bash(git commit:*)', 'Bash(gh:*)',
   'Edit(.claude/**)', 'Write(.claude/**)', 'Edit(.git/**)', 'Write(.git/**)'];
 const LOG_CAP = 1_500_000;
 
-const DATA = process.env.WORKPLACE_DATA ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data');
 const FOLDERS = path.join(DATA, 'projects.json');
 const recordFile = (repo, n) => path.join(DATA, 'issues', `${repo.replace('/', '__')}--${n}.json`);
 
-const live = new Map(); // runId -> {child, stopped}
-const busy = new Set(); // "repo#이슈" — 이슈마다 동시에 한 턴만. 이슈끼리는 병렬로 돌아간다.
+const live = new Map(); // runId -> {child, rec, run, stopped}
+const busy = new Set(); // "repo#이슈" — 이슈마다 동시에 한 턴만. 이슈끼리는 병렬로 돌아간다. (시작 중인 실행도 포함)
 const records = new Map(); // "repo#이슈" -> Promise<기록> (동시에 읽어도 객체가 하나만 만들어지게 Promise를 저장)
 
 const git = (cwd, ...args) => new Promise((ok, bad) => execFile('git', args, { cwd }, (err, out, serr) => (err ? bad(new Error(serr.trim() || err.message)) : ok(out.trim()))));
+const sh = (cmd, args) => new Promise((ok) => execFile(cmd, args, { windowsHide: true, timeout: 10_000 }, (err, out) => ok(err ? null : String(out))));
 
-// ---- 저장소: 읽지 못한 파일을 "없는 파일"로 취급하지 않는다 ----
-const problems = []; // 화면에 알릴 저장소 문제 {file, message, at}
-function note(file, message) {
-  const p = { file: path.basename(file), message, at: new Date().toISOString() };
-  console.error(`[workplace] ${p.file}: ${message}`);
-  if (!problems.some((x) => x.file === p.file && x.message === p.message)) problems.push(p);
-  if (problems.length > 20) problems.shift();
+// ---- 한도: 동시 실행 수와 하루 비용 ----
+const maxParallel = () => Number(process.env.WORKPLACE_MAX_PARALLEL ?? 3);
+const dailyUsd = () => Number(process.env.WORKPLACE_DAILY_USD ?? 10);
+const costSources = []; // 다른 모듈(오케스트레이터)이 쓴 오늘 비용을 합치기 위한 등록
+export const registerCostSource = (fn) => costSources.push(fn);
+const startOfToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.toISOString(); };
+
+/** 오늘(로컬 자정부터) 시작한 모든 실행의 비용 합. 구독제에서는 costUsd가 추정치라 상대적인 기준이다. */
+export async function todayCost() {
+  const since = startOfToday();
+  let sum = 0;
+  for (const rec of await allRecords()) for (const r of rec.runs) if (r.startedAt >= since) sum += r.costUsd ?? 0;
+  for (const fn of costSources) sum += await fn(since);
+  return sum;
+}
+export async function limits() {
+  const spentUsd = await todayCost();
+  return { maxParallel: maxParallel(), running: busy.size, free: Math.max(0, maxParallel() - busy.size), dailyUsd: dailyUsd(), spentUsd };
+}
+/** 새 실행·제안을 시작하기 전에 하루 비용 상한을 확인한다. */
+export async function assertBudget() {
+  const spent = await todayCost();
+  if (spent >= dailyUsd()) throw new AgentError(`오늘 사용한 비용(약 $${spent.toFixed(2)})이 일일 상한($${dailyUsd()})에 도달했습니다. 내일 다시 하거나 WORKPLACE_DAILY_USD로 조정하세요.`, 409);
 }
 
-/** 파일이 없을 때만 fallback. 권한·잠금 오류는 그대로 던지고, 깨진 파일은 덮어쓰지 않게 따로 보존한다. */
-async function readJson(file, fallback) {
-  let text;
-  try { text = await readFile(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return fallback; throw e; }
-  try { return JSON.parse(text.replace(/^﻿/, '')); } catch {
-    const kept = `${file}.corrupt-${Date.now()}`;
-    await rename(file, kept).catch(() => {});
-    note(file, `파일이 손상되어 ${path.basename(kept)}로 보존했습니다.`);
-    return fallback;
+// ---- 남은 claude 프로세스 정리 ----
+const killTree = (pid) => (process.platform === 'win32' ? sh('taskkill', ['/pid', String(pid), '/T', '/F']) : sh('kill', ['-TERM', String(pid)])); // Windows: 자식 프로세스까지
+
+/** 기록의 pid가 아직 살아 있고, 그 실행이 띄운 claude가 맞을 때만 종료한다(pid는 다른 프로그램에 다시 배정될 수 있다). */
+async function killOrphan(r) {
+  if (!Number.isInteger(r.pid) || r.pid <= 0) return false;
+  let name, startedMs;
+  if (process.platform === 'win32') {
+    const out = await sh('powershell', ['-NoProfile', '-Command', `$p = Get-Process -Id ${r.pid} -ErrorAction SilentlyContinue; if ($p) { "$($p.ProcessName)|$($p.StartTime.ToUniversalTime().ToString('o'))" }`]);
+    const [n, t] = String(out ?? '').trim().split('|');
+    name = n; startedMs = Date.parse(t);
+  } else {
+    name = String(await sh('ps', ['-o', 'comm=', '-p', String(r.pid)]) ?? '').trim();
+    startedMs = Date.parse(String(await sh('ps', ['-o', 'lstart=', '-p', String(r.pid)]) ?? '').trim());
   }
+  const delta = startedMs - Date.parse(r.startedAt); // 그 실행을 시작한 직후에 뜬 프로세스여야 한다
+  if (!/^claude(\.exe)?$/i.test(name ?? '') || !(delta >= -5000 && delta <= 120_000)) return false;
+  await killTree(r.pid);
+  return true;
 }
 
-// 임시 파일에 쓴 뒤 교체한다: 쓰는 도중 멈춰도 원본이 깨지지 않는다.
-async function atomicWrite(file, v) {
-  await mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}`;
-  await writeFile(tmp, JSON.stringify(v, null, 1));
-  for (let i = 0; ; i++) {
-    try { return await rename(tmp, file); } catch (e) { if (i >= 3 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e; await sleep(60); } // 백신 등이 잠깐 잡고 있을 때 재시도
+/** 서버를 끌 때: 띄워 둔 claude를 모두 종료하고 그 실행을 '중지됨'으로 저장한다. */
+export async function shutdown() {
+  const entries = [...live.values()];
+  for (const l of entries) {
+    l.stopped = true;
+    if (l.run?.status === 'running') Object.assign(l.run, { status: 'stopped', error: '서버가 종료되어 중지됨', endedAt: new Date().toISOString() });
   }
+  await Promise.all(entries.map(async (l) => { await killTree(l.child.pid); if (l.rec) await save(l.rec).catch(() => {}); }));
 }
-// 같은 파일에 대한 읽기-수정-쓰기와 쓰기는 한 줄로 세운다: 동시 저장이 서로를 덮어쓰지 못하게.
-const queues = new Map();
-const serial = (file, fn) => { const next = (queues.get(file) ?? Promise.resolve()).catch(() => {}).then(fn); queues.set(file, next); return next; };
-const writeJson = (file, v) => serial(file, () => atomicWrite(file, v));
-const save = (rec) => writeJson(recordFile(rec.repo, rec.issue.number), rec);
+
+// ---- 기록 읽기·쓰기 ----
+const save = (rec) => writeJson(recordFile(rec.repo, rec.issue.number), { ...rec, runs: rec.runs.map(({ log, ...r }) => r) }); // 로그는 별도 파일
 
 /** 저장 실패를 삼키지 않는다: 한 번 재시도하고, 그래도 안 되면 실행 기록에 경고를 남겨 화면에 보인다. */
 async function saveReporting(rec, run) {
@@ -105,7 +128,20 @@ function load(repo, issue) {
   if (!records.has(key)) {
     const p = (async () => {
       const rec = await readJson(recordFile(repo, issue.number), { repo, issue: { number: issue.number, title: issue.title, url: issue.url }, branch: null, plan: null, runs: [] });
-      for (const r of rec.runs) if (r.status === 'running' && !live.has(r.id)) Object.assign(r, { status: 'failed', error: '서버가 재시작되어 중단됨' }); // 재시작 전에 끝나지 못한 실행
+      let dirty = false;
+      for (const r of rec.runs) {
+        if (Array.isArray(r.log)) { // 예전 기록: 기록 안에 들어 있던 로그를 파일로 옮긴다(파일에 쓴 뒤에만 지운다)
+          if (r.log.length) await writeLog(r.id, r.log);
+          delete r.log;
+          dirty = true;
+        }
+        if (r.status === 'running' && !live.has(r.id)) { // 서버가 재시작되기 전에 끝나지 못한 실행: 남은 claude가 있으면 종료한다
+          const killed = await killOrphan(r);
+          Object.assign(r, { status: 'failed', error: killed ? '서버가 재시작되어 중단됨 (남아 있던 claude 프로세스를 종료했습니다)' : '서버가 재시작되어 중단됨' });
+          dirty = true;
+        }
+      }
+      if (dirty) await save(rec).catch((e) => note(recordFile(repo, issue.number), `저장 실패: ${e.message}`));
       return rec;
     })();
     records.set(key, p);
@@ -114,6 +150,21 @@ function load(repo, issue) {
   return records.get(key);
 }
 const strip = ({ log, ...r }) => r;
+
+/** 모든 이슈 기록(실행이 하나라도 있는 것). 읽지 못한 파일은 problems로 알린다. */
+async function allRecords() {
+  const dir = path.join(DATA, 'issues');
+  const recs = [];
+  for (const f of (await readdir(dir).catch(() => [])).filter((f) => f.endsWith('.json'))) {
+    try {
+      const raw = await readJson(path.join(dir, f), null);
+      if (raw?.runs?.length) recs.push(await load(raw.repo, raw.issue));
+    } catch (e) { note(f, `읽지 못했습니다: ${e.message}`); }
+  }
+  return recs;
+}
+/** 서버를 시작할 때 한 번: 모든 기록을 읽으면서 남은 claude 프로세스를 정리하고 예전 로그를 옮긴다. */
+export const recoverOrphans = () => allRecords();
 
 /** 저장된 작업 기록(앱을 다시 열어도 이어서 쓴다). 원본 로그는 getRun에서만 준다. */
 export async function getWork(repo, number) {
@@ -143,7 +194,7 @@ export async function confirm(repo, number) {
 export async function getRun(repo, number, id, withLog) {
   const r = (await load(repo, { number })).runs.find((x) => x.id === id);
   if (!r) throw new AgentError('실행 기록을 찾을 수 없습니다.', 404);
-  return withLog ? r : strip(r);
+  return withLog ? { ...strip(r), log: (await readLog(id)) ?? [] } : strip(r);
 }
 
 const branchName = (issue) => `issue-${issue.number}${/[a-z0-9]/i.test(issue.title) ? '-' + issue.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30).replace(/-$/, '') : ''}`;
@@ -179,6 +230,7 @@ function summary(rec) {
   return { repo: rec.repo, number: rec.issue.number, title: rec.issue.title, url: rec.issue.url, branch: rec.branch, stage, label, attention, pr: rec.pr ?? null,
     prError: prErrors.get(`${rec.repo}#${rec.issue.number}`) ?? null, warning: last?.warning ?? null,
     manualPending: manual(rec).filter((i) => !i.done).length,
+    costUsd: rec.runs.reduce((s, r) => s + (r.costUsd ?? 0), 0),
     model: last ? { requested: last.requestedModel, actual: last.actualModel } : null, runs: rec.runs.length, updatedAt: last?.endedAt ?? last?.startedAt ?? null, live: live?.slice(0, 120) ?? null };
 }
 
@@ -209,18 +261,11 @@ async function refreshPr(rec) {
 
 /** 모든 프로젝트의 이슈 세션. 내가 확인할 것(attention)이 먼저, 그다음 실행 중, 최근 순. 읽지 못한 기록은 problems로 알린다. */
 export async function listSessions() {
-  const dir = path.join(DATA, 'issues');
-  const recs = [];
-  for (const f of (await readdir(dir).catch(() => [])).filter((f) => f.endsWith('.json'))) {
-    try {
-      const raw = await readJson(path.join(dir, f), null);
-      if (raw?.runs?.length) recs.push(await load(raw.repo, raw.issue));
-    } catch (e) { note(f, `읽지 못했습니다: ${e.message}`); }
-  }
+  const recs = await allRecords();
   await Promise.all(recs.map(refreshPr));
   const rank = (s) => (s.attention ? 0 : s.stage === 'running' ? 1 : s.stage === 'done' ? 3 : 2);
   const sessions = recs.map(summary).sort((a, b) => rank(a) - rank(b) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
-  return { sessions, problems: [...problems] };
+  return { sessions, problems: getProblems() };
 }
 
 const header = (r) => `[에이전트 실행 정보]\n- 에이전트: Claude Code\n- 모델: ${r.requestedModel}\n- 추론 수준: ${r.effort} (지원: ${EFFORTS.join(', ')})\n- 선택 이유: ${r.reason}\n`;
@@ -241,7 +286,10 @@ function buildPrompt(run, issue, rec, text) {
 
 function onLine(run, line) {
   const total = run._logSize ?? 0;
-  if (total < LOG_CAP) { run.log.push(mask(line)); run._logSize = total + line.length; } // 토큰이 찍혀도 기록에는 가려서 남긴다
+  if (total < LOG_CAP) { // 토큰이 찍혀도 기록에는 가려서 남긴다. 로그는 기록 JSON이 아니라 별도 파일에 이어 쓴다.
+    appendLog(run.id, mask(line)).catch((e) => note(`${run.id}.log`, `로그 저장 실패: ${e.message}`));
+    run._logSize = total + line.length;
+  }
   let e; try { e = JSON.parse(line); } catch { return; }
   if (e.session_id) run.sessionId = e.session_id;
   const brief = (i = {}) => String(i.file_path ?? i.command ?? i.pattern ?? i.path ?? '').slice(0, 120);
@@ -263,7 +311,7 @@ function onLine(run, line) {
   }
 }
 
-export async function startRun({ repo, issue, kind, model, effort, reason, text }) {
+export async function startRun({ repo, issue, kind, model, effort, reason, text, intentId }) {
   if (!KINDS.includes(kind)) throw new AgentError('알 수 없는 실행 종류입니다.');
   if (!MODELS.includes(model)) throw new AgentError(`모델은 ${MODELS.join(', ')} 중 하나여야 합니다.`);
   if (!EFFORTS.includes(effort)) throw new AgentError(`추론 수준은 ${EFFORTS.join(', ')} 중 하나여야 합니다.`);
@@ -272,8 +320,11 @@ export async function startRun({ repo, issue, kind, model, effort, reason, text 
   const folder = await getFolder(repo);
   if (!folder) throw new AgentError('이 저장소의 로컬 폴더를 먼저 지정하세요.');
   await assertOrigin(folder, repo); // 연결한 뒤 origin이 바뀌었을 수 있다: 실행 직전에 다시 확인
+  await assertBudget();
   const key = `${repo}#${issue.number}`;
   if (busy.has(key)) throw new AgentError(`#${issue.number}은(는) 이미 실행 중입니다. 끝난 뒤 보내세요.`, 409);
+  // 상한 검사와 busy 등록 사이에 await가 없어, 동시에 여러 시작이 와도 상한을 넘지 못한다
+  if (busy.size >= maxParallel()) throw new AgentError(`동시 실행 상한(${maxParallel()}개)에 도달했습니다. 실행 중인 작업이 끝난 뒤 시작하세요. (WORKPLACE_MAX_PARALLEL로 조정)`, 409);
   busy.add(key);
   let rec, run;
   try {
@@ -297,11 +348,11 @@ export async function startRun({ repo, issue, kind, model, effort, reason, text 
     const cwd = resumed?.cwd ?? (writes ? rec.worktree : folder); // 세션을 이어갈 땐 처음 시작한 폴더에서
 
     const prev = rec.runs.at(-1);
-    const userText = kind === 'followup' ? text.trim() : [kind === 'implement' ? '이 계획으로 실행' : rec.plan ? '계획 다시 만들기' : '계획 만들기', text?.trim()].filter(Boolean).join('\n'); // 채팅에 내 말풍선으로 보인다
+    const userText = kind === 'followup' ? text.trim() : [kind === 'implement' ? '이 계획으로 실행' : rec.plan ? '계획 다시 만들기' : intentId ? '계획 만들기 (오케스트레이터 제안으로 시작)' : '계획 만들기', text?.trim()].filter(Boolean).join('\n'); // 채팅에 내 말풍선으로 보인다
     run = { id: randomUUID(), kind, userText, agent: 'Claude Code', requestedModel: model, actualModel: null, effort, reason: reason.trim(),
       modelChange: prev && prev.requestedModel !== model ? { from: prev.requestedModel, to: model, reason: reason.trim() } : null,
       mode: writes ? 'acceptEdits' : 'plan', branch: writes ? rec.branch : null, cwd, startedAt: new Date().toISOString(), endedAt: null,
-      status: 'running', sessionId: null, events: [], result: null, isError: false, costUsd: null, error: null, log: [] };
+      status: 'running', sessionId: null, pid: null, intentId: intentId ?? null, events: [], result: null, isError: false, costUsd: null, error: null };
     const promptText = buildPrompt(run, issue, rec, text);
     run.prompt = mask(promptText); // 기록에는 가린 사본만 남긴다
     rec.runs.push(run);
@@ -314,7 +365,7 @@ export async function startRun({ repo, issue, kind, model, effort, reason, text 
       ...(resume ? ['--resume', resume] : []), ...(writes ? ['--allowedTools', ALLOWED.join(','), '--disallowedTools', DENIED.join(',')] : [])];
     // GitHub 토큰은 에이전트(와 그가 실행하는 npm test 등)에 넘기지 않는다
     const child = spawn('claude', args, { cwd, env: cleanEnv(process.env), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-    live.set(run.id, { child });
+    live.set(run.id, { child, rec, run });
     let buf = '';
     let errText = '';
     // 예상 밖 이벤트 하나가 서버 전체를 죽이지 않게 한 줄씩 감싼다
@@ -327,7 +378,7 @@ export async function startRun({ repo, issue, kind, model, effort, reason, text 
       try {
         if (buf.trim()) feed(buf);
         const stopped = live.get(run.id)?.stopped;
-        run.endedAt = new Date().toISOString();
+        run.endedAt = run.endedAt ?? new Date().toISOString();
         const empty = !String(run.result ?? '').trim(); // 빈 응답은 성공이 아니다: 아무것도 검증되지 않은 채 확인 단계로 넘어가는 것을 막는다
         run.status = stopped ? 'stopped' : code === 0 && !run.isError && !empty ? 'done' : 'failed';
         if (run.status === 'failed') run.error = mask(errText.trim() || run.result || (code === 0 ? '에이전트가 빈 응답을 반환했습니다.' : `종료 코드 ${code}`));
@@ -342,6 +393,9 @@ export async function startRun({ repo, issue, kind, model, effort, reason, text 
       }
       await saveReporting(rec, run);
     });
+    // pid를 저장해 둔다: 서버가 갑자기 꺼져도 다음 시작 때 남은 claude를 찾아 정리할 수 있게
+    run.pid = child.pid ?? null;
+    await save(rec).catch(() => {});
     child.stdin.end(promptText);
     return strip(run);
   } catch (e) {
@@ -358,5 +412,5 @@ export function stopRun(id) {
   const l = live.get(id);
   if (!l) throw new AgentError('실행 중인 작업이 아닙니다.', 404);
   l.stopped = true;
-  execFile('taskkill', ['/pid', String(l.child.pid), '/T', '/F'], () => l.child.kill()); // Windows: claude의 자식 프로세스까지 종료
+  killTree(l.child.pid).then(() => l.child.kill()); // 자식 프로세스까지 종료
 }
