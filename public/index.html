@@ -93,6 +93,9 @@ input[type=text], input:not([type]), textarea, select { padding: 7px 10px; borde
 .card-sys .actions, .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 .card-sys form { display: flex; gap: 8px; margin-top: 8px; }
 .card-sys form input { flex: 1; min-width: 0; }
+.vline { margin: 6px 0; }
+.verdict { margin: 8px 0; }
+.verdict ul { margin: 6px 0; padding-left: 18px; }
 .chk { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; }
 .chk input { flex: none; width: 18px; height: 18px; margin: 3px 0 0; }
 .composer { border-top: 1px solid var(--line); padding: 10px 22px 16px; max-height: 50vh; overflow: auto; } /* 확대해도 대화 영역이 사라지지 않게 */
@@ -185,7 +188,7 @@ function keepFocus(fn) {
   if (k) document.querySelector(`[data-k="${CSS.escape(k)}"]`)?.focus({ preventScroll: true });
 }
 
-const KIND = { plan: '계획', implement: '구현', followup: '추가 지시' };
+const KIND = { plan: '계획', implement: '구현', followup: '추가 지시', verify: '검증' };
 const STATUS = { running: '실행 중', done: '완료', failed: '실패', stopped: '중지됨' };
 const STAGE_CLASS = { running: '', failed: 'blocked', 'plan-ready': 'blocked', 'manual-check': 'blocked', 'merge-wait': '', done: 'ready', new: '' };
 const QSTATE = { ready: ['시작 가능', 'ready'], blocked: ['선행 대기', 'blocked'], 'in-progress': ['PR 진행 중', ''], 'awaiting-merge': ['PR 검토·머지 대기', ''] };
@@ -584,6 +587,25 @@ function checkCard() {
   const d = W.data;
   const sens = [...new Set(d.runs.flatMap((r) => r.sensitive ?? []))];
   const running = isRunning();
+  // 승인한 계획, 서버가 직접 돌린 테스트, 독립 검증 결과와 검증 버튼
+  const lastWork = [...d.runs].reverse().find((r) => r.kind !== 'verify' && r.kind !== 'plan' && r.status === 'done');
+  const lastVerify = [...d.runs].reverse().find((r) => r.kind === 'verify');
+  const vb = h('button', { type: 'button', 'data-k': 'verify' }, lastVerify?.status === 'done' ? '다시 검증하기' : '결과 검증하기');
+  vb.disabled = running || lastWork?.verification?.status === 'running';
+  vb.addEventListener('click', () => {
+    const model = W.cfg?.model ?? 'sonnet';
+    api.post('/api/runs', { repo: W.repo, issue: W.issue.number, kind: 'verify', model, effort: 'medium',
+      reason: `검증은 구현자와 다른 세션이 코드와 diff를 읽고 완료 기준과 비교하는 읽기 전용 판단이라, 구현보다 낮은 추론 수준(medium)으로도 충분해 ${model}로 진행` })
+      .then((r) => { W.data.runs.push(r); renderChat(); loadSessions(); say('검증을 시작했습니다'); })
+      .catch((e) => toast(`검증을 시작하지 못했습니다: ${e.message}`));
+  });
+  const evidenceNodes = [
+    d.approvedPlan ? h('p', { class: 'muted' }, `승인한 계획: ${new Date(d.approvedPlan.approvedAt).toLocaleString('ko-KR')}에 확인하고 실행했습니다.`) : null,
+    lastWork?.verification ? verificationLine(lastWork.verification) : null,
+    lastVerify?.status === 'done' && lastVerify.verdict ? h('div', { class: 'vline' }, h('span', { class: 'muted' }, '독립 검증: '), h('span', { class: `badge ${(VERDICT[lastVerify.verdict.verdict] ?? VERDICT.unknown)[1]}` }, (VERDICT[lastVerify.verdict.verdict] ?? VERDICT.unknown)[0]), h('span', { class: 'muted' }, ' (위 대화에서 기준별 근거를 볼 수 있습니다)'))
+      : lastVerify && lastVerify.status !== 'done' && lastVerify.status !== 'running' ? h('p', { class: 'err-text' }, `독립 검증이 끝나지 못했습니다: ${lastVerify.error ?? STATUS[lastVerify.status]}`) : null,
+    h('div', { class: 'actions' }, vb, h('span', { class: 'muted' }, '구현자와 다른 읽기 전용 세션이 완료 기준과 비교합니다(참고용).')),
+  ];
   const rows = d.manual.map((i) => {
     const cb = h('input', { type: 'checkbox', 'data-k': `chk:${i.text}` });
     cb.checked = i.done;
@@ -598,6 +620,7 @@ function checkCard() {
   const waitingMerge = d.summary.stage === 'merge-wait';
   return h('div', { class: 'card-sys warn' },
     h('h2', {}, waitingMerge ? '머지 대기' : '직접 확인 대기'),
+    ...evidenceNodes,
     sens.length ? h('p', { class: 'err-text', role: 'alert' }, `실행 설정 파일이 바뀌었습니다: ${sens.join(', ')} — 에이전트가 실행하는 명령(npm test 등)에 영향을 줄 수 있으니, 머지 전에 이 파일들의 변경 내용(diff)을 먼저 직접 확인하세요.`) : null,
     h('h3', {}, '직접 확인할 항목'),
     rows.length ? rows : h('p', { class: 'muted' }, '이슈와 에이전트 보고에 직접 확인 항목이 없습니다. 바뀐 내용을 보고 판단하세요.'),
@@ -609,12 +632,38 @@ function checkCard() {
       : h('div', { class: 'actions' }, done), msgEl);
 }
 
+// 서버가 직접 돌린 테스트(구현 에이전트의 "통과" 보고가 아니라 서버가 만든 근거)
+const TEST = { passed: ['통과', 'ready'], failed: ['실패', 'blocked'], timeout: ['시간 초과', 'blocked'], none: ['테스트 명령 없음', 'blocked'], error: ['실행 오류', 'blocked'], running: ['실행 중…', ''] };
+function verificationLine(v) {
+  const [label, cls] = TEST[v.status] ?? [v.status, ''];
+  return h('div', { class: 'vline' }, h('span', { class: 'muted' }, '서버가 직접 돌린 테스트: '), h('span', { class: `badge ${cls}` }, label),
+    v.cmd ? h('span', { class: 'muted' }, ` ${v.cmd}${v.seconds != null ? ` · ${v.seconds}초` : ''}`) : null,
+    v.note ? h('div', { class: 'muted' }, v.note) : null,
+    v.tail ? h('details', {}, h('summary', {}, '테스트 출력 끝부분'), h('pre', {}, v.tail)) : null);
+}
+
+// 독립 검증 결과: 구현자와 다른 읽기 전용 세션의 판정. 참고용이며 서버 근거와 어긋나면 서버가 낮춘다.
+const VERDICT = { pass: ['충족', 'ready'], partial: ['일부만 충족', 'blocked'], fail: ['미충족', 'blocked'], unknown: ['판단 못 함', 'blocked'] };
+const CRIT = { met: '충족', unmet: '미충족', unknown: '확인 못함' };
+function verdictCard(r) {
+  const v = r.verdict;
+  const [label, cls] = VERDICT[v.verdict] ?? VERDICT.unknown;
+  return h('div', { class: 'card-sys verdict' },
+    h('div', {}, h('b', {}, '독립 검증 결과 '), h('span', { class: `badge ${cls}` }, label), h('span', { class: 'muted' }, ' · 참고용입니다. 직접 확인은 그대로 필요합니다.')),
+    r.result ? h('p', { class: 'text' }, r.result) : null,
+    v.criteria.length ? h('ul', {}, v.criteria.map((c) => h('li', {}, h('b', {}, `[${CRIT[c.status]}] `), c.text, c.evidence ? h('div', { class: 'muted' }, `근거: ${c.evidence}`) : null))) : null,
+    v.scopeChange?.needed ? h('p', { class: 'err-text' }, `범위 변경이 필요하다고 판단했습니다: ${v.scopeChange.reason}`) : null,
+    ...(v.caveats ?? []).map((c) => h('p', { class: 'err-text' }, c)));
+}
+
 function botBlock(r) {
   const el = h('div', { class: 'msg bot', id: `run-${r.id}` });
   const tools = r.events.filter((e) => e.t !== 'text');
   el.append(h('div', { class: 'muted' }, `${KIND[r.kind]} · ${STATUS[r.status]} · ${r.requestedModel} → ${r.actualModel ?? '확인 불가'}`));
   if (r.warning) el.append(h('div', { class: 'err-text', role: 'alert' }, r.warning));
   if (r.sensitive?.length) el.append(h('div', { class: 'err-text' }, `실행 설정 파일이 바뀌었습니다: ${r.sensitive.join(', ')}`));
+  if (r.planRunId) el.append(h('div', { class: 'muted' }, '승인한 계획으로 실행했습니다.'));
+  if (r.verification) el.append(verificationLine(r.verification));
   if (r.status === 'running') {
     for (const ev of r.events.slice(-30)) el.append(h('div', { class: ev.t === 'text' ? 'text' : ev.t }, ev.t === 'tool' ? '▸ ' : ev.t === 'warn' ? '! ' : '', ev.text));
     const stop = h('button', { type: 'button', 'data-k': 'stop' }, '중지');
@@ -622,7 +671,8 @@ function botBlock(r) {
     el.append(h('div', { class: 'muted' }, '작업 중…'), stop);
   } else {
     if (tools.length) el.append(h('details', {}, h('summary', {}, `작업 과정 ${tools.length}단계`), tools.map((ev) => h('div', { class: ev.t }, ev.t === 'tool' ? '▸ ' : '! ', ev.text))));
-    if (r.status === 'done') el.append(h('div', { class: `text${r.kind === 'plan' ? ' plan' : ''}` }, r.result || '(응답 없음)'));
+    if (r.status === 'done' && r.kind === 'verify' && r.verdict) el.append(verdictCard(r));
+    else if (r.status === 'done') el.append(h('div', { class: `text${r.kind === 'plan' ? ' plan' : ''}` }, r.result || '(응답 없음)'));
     else el.append(h('div', { class: 'err-text', role: 'alert' }, r.status === 'stopped' ? '중지했습니다.' : `실패: ${r.error}`));
   }
   const logD = h('details', {}, h('summary', {}, '원본 로그'));
@@ -654,7 +704,7 @@ function renderThread() {
   if (d.merged) nodes.push(h('div', { class: 'msg' }, h('div', { class: 'card-sys ok' }, h('h2', {}, '머지 완료'), h('p', {}, `PR이 머지되었습니다 (${String(d.merged).slice(0, 10)}). 이 이슈는 끝났습니다.`),
     h('p', { class: 'muted' }, d.worktreeNote ?? '이 이슈 전용 작업 폴더는 정리했습니다.'))));
   else if ((st === 'manual-check' || st === 'merge-wait') && !isRunning()) nodes.push(h('div', { class: 'msg' }, checkCard()));
-  else if (st === 'plan-ready') nodes.push(h('div', { class: 'msg' }, h('div', { class: 'card-sys warn' }, h('p', {}, '계획이 준비됐습니다. 아래에서 "이 계획으로 실행"을 누르거나, 수정 의견·질문을 보내세요.'))));
+  else if (st === 'plan-ready') nodes.push(h('div', { class: 'msg' }, h('div', { class: 'card-sys warn' }, h('p', {}, '계획이 준비됐습니다. 읽어 보고 아래에서 "이 계획 승인하고 실행"을 누르거나, 수정 의견·질문을 보내세요. 승인한 계획과 시각이 기록됩니다.'))));
   th.replaceChildren(...nodes);
   if (near) th.scrollTop = th.scrollHeight;
 }
@@ -679,7 +729,8 @@ function renderComposer() {
   ta.addEventListener('input', () => { W.draft = ta.value; });
   const go = async (kind) => {
     try {
-      const r = await api.post('/api/runs', { repo: W.repo, issue: W.issue.number, kind, model: c.model, effort: c.effort, reason: c.reason, text: ta.value });
+      // 계획 승인: 화면에서 본 계획의 ID를 함께 보낸다. 그 사이 계획이 바뀌었으면 서버가 409로 거절한다.
+      const r = await api.post('/api/runs', { repo: W.repo, issue: W.issue.number, kind, model: c.model, effort: c.effort, reason: c.reason, text: ta.value, planRunId: kind === 'implement' ? d.plan?.runId : undefined });
       W.draft = '';
       W.data.runs.push(r);
       W.data.summary = { ...(W.data.summary ?? {}), stage: 'running' };
@@ -697,7 +748,7 @@ function renderComposer() {
   const err = h('p', { class: 'err-text', role: 'alert' });
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !off) main.click(); });
   const main = !hasPlan ? send('계획 만들기', 'plan', true) : send('보내기', 'followup', false, true);
-  const chips = hasPlan && !impl ? h('div', { class: 'chips' }, send('이 계획으로 실행', 'implement', true), send('의견 반영해 계획 다시', 'plan', false)) : null;
+  const chips = hasPlan && !impl ? h('div', { class: 'chips' }, send('이 계획 승인하고 실행', 'implement', true), send('의견 반영해 계획 다시', 'plan', false)) : null;
 
   const sum = h('summary', {}, '');
   const reasonIn = h('input', { id: 'reasonIn' });

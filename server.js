@@ -46,7 +46,7 @@ async function post(req, res, url) {
   if (url.pathname === '/api/runs') {
     const n = issueNo(b.issue);
     if (!n) return fail(res, 400, 'bad-issue', '이슈 번호가 올바르지 않습니다.');
-    const run = await startRun({ repo, issue: await fetchIssue(repo, n), kind: b.kind, model: b.model, effort: b.effort, reason: b.reason, text: b.text });
+    const run = await startRun({ repo, issue: await fetchIssue(repo, n), kind: b.kind, model: b.model, effort: b.effort, reason: b.reason, text: b.text, planRunId: b.planRunId });
     return send(res, 202, run);
   }
   return fail(res, 404, 'not-found', 'not found');

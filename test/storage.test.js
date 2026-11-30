@@ -9,7 +9,7 @@ import path from 'node:path';
 
 const data = await mkdtemp(path.join(os.tmpdir(), 'wp-data-'));
 process.env.WORKPLACE_DATA = data; // agent.js를 불러오기 전에 지정해야 한다
-const { listSessions, getWork, getRun, setFolder, startRun, AgentError } = await import('../src/agent.js');
+const { listSessions, getWork, getRun, setFolder, startRun, runServerTests, AgentError } = await import('../src/agent.js');
 const { decideIntent } = await import('../src/orchestrator.js');
 
 const issues = path.join(data, 'issues');
@@ -127,4 +127,80 @@ test('제안 승인: 이미 처리된 제안은 409, 그 사이 상태가 바뀐
   assert.equal((await decideIntent('i-2', 'reject')).status, 'rejected');
   await assert.rejects(decideIntent('i-2', 'approve'), (e) => e.status === 409); // 거부한 제안은 승인할 수 없다
   await assert.rejects(decideIntent('nope', 'approve'), (e) => e.status === 404);
+});
+
+const impl = { id: 'i1', kind: 'implement', status: 'done', startedAt: '2026-01-01T00:00:00Z', events: [], result: '## 직접 확인할 항목\n- 화면 A 확인' };
+const rec = (n, runs, extra = {}) => writeFile(path.join(issues, `o__a--${n}.json`), JSON.stringify({ repo: 'o/a', issue: { number: n, title: 't', url: 'u', body: '' }, branch: `issue-${n}`, worktree: null, plan: { runId: 'p', text: 'x' }, runs, ...extra }));
+const verifyRun = (status, result = '') => ({ id: `v-${status}`, kind: 'verify', status, startedAt: '2026-01-01T01:00:00Z', events: [], result, error: status === 'failed' ? '검증이 실패함' : null });
+
+test('계획 승인: 화면에서 본 계획과 저장된 계획이 다르면 구현을 시작하지 않고, 승인 기록도 남기지 않는다', async () => {
+  await writeFile(path.join(issues, 'o__a--30.json'), JSON.stringify({ repo: 'o/a', issue: { number: 30, title: 't', url: 'u' }, branch: null,
+    plan: { runId: 'plan-new', text: '새 계획' }, runs: [{ id: 'plan-new', kind: 'plan', status: 'done', startedAt: '2026-01-01T00:00:00Z', events: [], result: '새 계획' }] }));
+  const issue = { number: 30, title: 't', body: '', url: 'https://github.com/o/a/issues/30' };
+  const start = (planRunId) => startRun({ repo: 'o/a', issue, kind: 'implement', model: 'sonnet', effort: 'low', reason: '테스트', planRunId });
+  await assert.rejects(start('plan-old'), (e) => e instanceof AgentError && e.status === 409 && /다릅니다/.test(e.message));
+  await assert.rejects(start(undefined), (e) => e.status === 409); // 계획 ID 없이는 승인으로 인정하지 않는다
+  const w = await getWork('o/a', 30);
+  assert.equal(w.approvedPlan, undefined);
+  assert.equal(w.runs.length, 1);
+});
+
+test('검증: 구현 결과가 없으면 시작하지 않는다', async () => {
+  await rec(31, [{ id: 'p31', kind: 'plan', status: 'done', startedAt: '2026-01-01T00:00:00Z', events: [], result: 'x' }]);
+  const issue = { number: 31, title: 't', body: '', url: 'u' };
+  await assert.rejects(startRun({ repo: 'o/a', issue, kind: 'verify', model: 'sonnet', effort: 'medium', reason: '테스트' }), (e) => e instanceof AgentError && /검증할 구현 결과가 없습니다/.test(e.message));
+});
+
+test('검증 실행은 작업 결과가 아니다: 검증이 실패해도 구현 결과는 "직접 확인 대기"로 남고, 검증 보고의 항목은 직접 확인 목록에 섞이지 않는다', async () => {
+  await rec(32, [impl, verifyRun('failed')]);
+  const s = (await getWork('o/a', 32)).summary;
+  assert.equal(s.stage, 'manual-check'); // 마지막 실행이 검증(실패)이어도 구현 결과를 기준으로 본다
+  assert.equal(s.attention, true);
+
+  await rec(33, [impl, verifyRun('done', '## 직접 확인할 항목\n- 검증이 쓴 항목')]);
+  const w = await getWork('o/a', 33);
+  assert.deepEqual(w.manual.map((i) => i.text), ['화면 A 확인']); // 구현 보고의 항목만
+});
+
+test('재시작 때 "서버 테스트 실행 중"으로 남은 기록은 오류로 정리한다', async () => {
+  await rec(35, [{ ...impl, verification: { status: 'running', at: '2026-01-01T00:01:00Z' } }]);
+  const w = await getWork('o/a', 35);
+  assert.equal(w.runs[0].verification.status, 'error');
+  assert.match(w.runs[0].verification.note, /재시작/);
+});
+
+const mkRepo = async (pkgText) => { // pkgText: 커밋할 package.json 본문(null이면 package.json 없는 저장소)
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'wp-t-'));
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  await writeFile(path.join(dir, pkgText === null ? 'README.md' : 'package.json'), pkgText ?? 'x');
+  execFileSync('git', ['add', '-A'], { cwd: dir });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: dir });
+  return dir;
+};
+const pkgWith = (cmd) => JSON.stringify({ scripts: { test: cmd } });
+
+test('서버 테스트: 커밋된 package.json의 명령을 직접 돌려 통과·실패·명령 없음을 근거로 남긴다', async () => {
+  const ok = await runServerTests(await mkRepo(pkgWith('node -e "process.exit(0)"')));
+  assert.equal(ok.status, 'passed');
+  assert.equal(ok.exitCode, 0);
+  const bad = await runServerTests(await mkRepo(pkgWith('node -e "console.log(\'FAILED_MARK\'); process.exit(3)"')));
+  assert.equal(bad.status, 'failed');
+  assert.equal(bad.exitCode, 3);
+  assert.match(bad.tail, /FAILED_MARK/);
+  assert.equal((await runServerTests(await mkRepo(null))).status, 'none');
+});
+
+test('서버 테스트: 에이전트가 작업 폴더의 package.json을 고쳐도 서버가 돌리는 명령은 커밋된 것이다', async () => {
+  const dir = await mkRepo(pkgWith('node -e "process.exit(0)"'));
+  await writeFile(path.join(dir, 'package.json'), pkgWith('node -e "process.exit(1)"')); // 커밋되지 않은 변조
+  const r = await runServerTests(dir);
+  assert.equal(r.status, 'passed'); // 변조된 명령(실패)이 아니라 커밋된 명령(통과)을 돌렸다
+  assert.match(r.porcelain, /package\.json/); // 변경 사실은 근거에 그대로 보인다
+});
+
+test('서버 테스트: 시간이 넘으면 timeout으로 끝낸다', async () => {
+  process.env.WORKPLACE_TEST_TIMEOUT_S = '1';
+  const r = await runServerTests(await mkRepo(pkgWith('node -e "setTimeout(() => {}, 60000)"')));
+  delete process.env.WORKPLACE_TEST_TIMEOUT_S;
+  assert.equal(r.status, 'timeout');
 });
