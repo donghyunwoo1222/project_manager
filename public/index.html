@@ -287,6 +287,7 @@ const sample = new URLSearchParams(location.search).get('sample');
 const link = (url, text) => h('a', { href: url, target: '_blank', rel: 'noopener' }, text);
 
 // 스크린리더용 상태 안내(눈에는 안 보임). 같은 문장도 다시 읽히도록 비웠다가 채운다.
+const isSend = (e) => e.key === 'Enter' && !e.shiftKey && !e.isComposing; // 한글 조합 중 Enter는 글자 확정이라 보내지 않는다
 const say = (t) => { const l = $('live'); l.textContent = ''; setTimeout(() => { l.textContent = t; }, 60); };
 // 눈에도 보이는 오류 알림(6초). 실패가 조용히 사라지지 않게 한다.
 const toast = (t) => { say(t); const el = h('div', { class: 'toast', role: 'status' }, t); document.body.append(el); setTimeout(() => el.remove(), 6000); };
@@ -865,7 +866,7 @@ function orchCard() {
   const send = h('button', { type: 'button', class: 'primary', 'data-k': 'orchSend' }, '보내기');
   send.disabled = o.busy;
   send.addEventListener('click', () => orchSend(ta.value));
-  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !o.busy) send.click(); });
+  ta.addEventListener('keydown', (e) => { if (isSend(e)) { e.preventDefault(); if (!o.busy) send.click(); } });
   const chip = (label) => { const b = h('button', { type: 'button' }, label); b.disabled = o.busy; b.addEventListener('click', () => orchSend(label)); return b; };
   return h('section', { class: 'card-sys orch', 'aria-labelledby': 'orch-title' }, h('h2', { id: 'orch-title' }, '오케스트레이터'),
     h('p', {}, '작업 분배를 제안합니다. 승인한 작업만 실행합니다.'),
@@ -875,7 +876,7 @@ function orchCard() {
       lim ? h('span', {}, `오늘 비용 약 $${lim.spentUsd.toFixed(2)} / $${lim.dailyUsd}`) : null) : null,
     o.error ? h('p', { class: 'err-text' }, `오케스트레이터 정보를 읽지 못했습니다: ${o.error}`) : null,
     th, legacy, h('div', { class: 'actions' }, chip('지금 상황 어때?'), chip('병렬로 시작할 이슈 나눠줘')),
-    ta, h('div', { class: 'actions' }, send, h('span', { class: 'muted' }, 'Ctrl+Enter로 보내기')), feedbackBoard());
+    ta, h('div', { class: 'actions' }, send, h('span', { class: 'muted' }, 'Enter로 보내기 · Shift+Enter 줄바꿈')), feedbackBoard());
 }
 
 // ================= 빈 화면(홈): 지금 판단할 것 =================
@@ -1182,7 +1183,7 @@ function renderChatDraft() {
   engine.disabled = !draft.providers || draft.submitting || !!draft.request;
   engine.addEventListener('change', () => {
     const config = providers[engine.value];
-    const effort = config.efforts.includes(draft.cfg?.effort) ? draft.cfg.effort : 'high';
+    const effort = config.efforts.includes(draft.cfg?.effort) ? draft.cfg.effort : 'medium';
     draft.cfg = { provider: engine.value, model: config.models[0], effort, reason: '', dirty: false };
   });
   const composer = h('form', { class: 'composer chat-draft' },
@@ -1191,7 +1192,7 @@ function renderChatDraft() {
   if (picker) composer.id = 'new-chat-composer';
   if (picker) picker.setAttribute('form', composer.id);
   message.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); composer.requestSubmit(); }
+    if (isSend(event)) { event.preventDefault(); composer.requestSubmit(); }
   });
   composer.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -1208,7 +1209,7 @@ function renderChatDraft() {
       const address = { repo: issue.repo, issue: issue.number, workId: draft.id };
       thread = await api.post('/api/workstreams', { ...address, message: text });
       await api.post('/api/runs', { ...address, kind: 'plan', firstPlan: true, provider: draft.cfg?.provider ?? 'claude', text,
-        model: draft.cfg?.model ?? 'sonnet', effort: draft.cfg?.effort ?? 'high',
+        model: draft.cfg?.model ?? 'sonnet', effort: draft.cfg?.effort ?? 'medium',
         reason: draft.cfg?.reason?.trim() || '첫 작업 요청의 범위와 완료 기준을 정리하기 위해 계획 실행' });
     } catch (e) {
       draft.error = e.message;
@@ -1407,7 +1408,7 @@ function checkCard() {
     waitingMerge
       ? [d.prError ? h('p', { class: 'err-text', role: 'alert' }, `PR 상태 확인 실패(${d.prError.kind}): ${d.prError.message} 이미 머지됐어도 화면에 반영되지 않을 수 있습니다.`) : null,
         h('p', {}, d.pr ? ['PR ', link(d.pr.url, `#${d.pr.number}`), `이(가) ${d.pr.state === 'open' ? '열려 있습니다' : '닫혔습니다'}. `] : 'PR이 아직 없습니다. ', 'GitHub에서 PR을 머지하면 자동으로 완료 처리됩니다.'),
-        d.pr || !d.worktree ? null : h('pre', {}, `cd "${d.worktree}"\ngit add -A\ngit commit -m "#${W.issue.number} 작업 완료"\ngit push -u origin ${d.branch}\n# 그다음 GitHub에서 PR 생성 (Workplace는 푸시·PR을 만들지 않습니다)`),
+        d.pr || !d.worktree ? null : h('pre', {}, `cd "${d.worktree}"\ngit add -A\ngit commit -m "#${W.issue.number} 작업 완료"\ngit push -u origin ${d.branch}\n# 에이전트가 이미 푸시했다면 건너뛰고, 그다음 GitHub에서 PR 생성(Workplace는 머지하지 않습니다)`),
         h('p', { class: 'muted' }, '고칠 것이 있으면 아래 입력창에 지시를 보내세요. 직접 확인을 처음부터 다시 합니다.')]
       : h('div', { class: 'actions' }, done), msgEl);
 }
@@ -1588,7 +1589,14 @@ function renderComposer() {
   const hasPlan = !!d.plan;
   const impl = d.runs.some((r) => r.kind === 'implement');
   const providers = d.providers ?? { claude: { label: 'Claude Code', models: d.models, efforts: d.efforts } };
-  const c = (W.cfg ??= { provider: 'claude', model: 'sonnet', effort: 'high', reason: '', dirty: false });
+  const c = (W.cfg ??= { provider: 'claude', model: 'sonnet', effort: 'medium', reason: '', dirty: false });
+  if (!c.picked && c.provider === 'claude') { // 오케스트레이터가 이 이슈에 추천한 모델·추론 수준을 따른다(사람이 직접 바꾸면 그 선택을 유지)
+    const want = !hasPlan ? 'plan' : 'implement';
+    const same = (x) => x.issue === view.issue.number;
+    const x = S.orch.intents.findLast((it) => it.repo?.toLowerCase() === view.repo?.toLowerCase() && (it.kind ?? 'plan') === want
+      && ['proposed', 'applied'].includes(it.status) && it.items.some(same))?.items.find(same);
+    if (x && providers.claude.models.includes(x.model) && providers.claude.efforts.includes(x.effort)) { c.model = x.model; c.effort = x.effort; }
+  }
   const defReason = () => `이슈 범위 파악과 구현·검증을 위해 ${providers[c.provider].label}의 ${modelLabel(c.model)}, 추론 수준 ${c.effort}로 시작`;
   if (!c.dirty) c.reason = defReason();
   const off = running || !!d.merged || (!d.folder && !sample) || sample;
@@ -1621,7 +1629,7 @@ function renderComposer() {
     return b;
   };
   const err = h('p', { class: 'err-text', role: 'alert' }, view.startupError ?? '');
-  ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !off) main.click(); });
+  ta.addEventListener('keydown', (e) => { if (isSend(e)) { e.preventDefault(); if (!off) main.click(); } });
   const main = !hasPlan ? send('계획 만들기', 'plan', true) : send('보내기', 'followup', false, true);
   const chips = hasPlan && !impl ? h('div', { class: 'chips' }, send('이 계획 승인하고 실행', 'implement', true), send('의견 반영해 계획 다시', 'plan', false)) : null;
 
@@ -1648,12 +1656,12 @@ function renderComposer() {
   const choices = (opts) => opts.map((o) => h('option', { value: o }, modelLabel(o)));
   const modelSelect = h('select', { 'aria-label': '모델' }, choices(providers[c.provider].models));
   modelSelect.value = c.model;
-  modelSelect.addEventListener('change', () => { c.model = modelSelect.value; updateSettings(); });
+  modelSelect.addEventListener('change', () => { c.model = modelSelect.value; c.picked = true; updateSettings(); });
   const efforts = h('div', { class: 'efforts' });
   const renderEfforts = () => efforts.replaceChildren(...providers[c.provider].efforts.map((effort) => {
     const radio = h('input', { class: 'sr-only', type: 'radio', name: 'reasoning-effort', value: effort });
     radio.checked = c.effort === effort;
-    radio.addEventListener('change', () => { c.effort = effort; updateSettings(); });
+    radio.addEventListener('change', () => { c.effort = effort; c.picked = true; updateSettings(); });
     return h('label', {}, radio, h('span', {}, effortNames[effort] ?? effort));
   }));
   const providerSelect = h('select', { 'aria-label': '실행 에이전트', 'data-k': 'agent-provider' },
@@ -1661,9 +1669,10 @@ function renderComposer() {
   providerSelect.value = c.provider;
   providerSelect.addEventListener('change', () => {
     c.provider = providerSelect.value;
+    c.picked = true;
     const config = providers[c.provider];
     c.model = config.models[0];
-    if (!config.efforts.includes(c.effort)) c.effort = 'high';
+    if (!config.efforts.includes(c.effort)) c.effort = 'medium';
     modelSelect.replaceChildren(...choices(config.models));
     modelSelect.value = c.model;
     renderEfforts();
@@ -1678,9 +1687,9 @@ function renderComposer() {
     h('fieldset', {}, h('legend', {}, '추론 수준'), efforts), handoff,
     h('details', { class: 'reason' }, h('summary', {}, '선택 이유'),
       h('label', { class: 'sr-only', for: 'reasonIn' }, '선택 이유'), reasonIn));
-  // 막혀 있는 이유는 placeholder뿐 아니라 눈에 보이는 글로도 알려준다. Ctrl+Enter 안내도 보인다.
+  // 막혀 있는 이유는 placeholder뿐 아니라 눈에 보이는 글로도 알려준다. Enter 전송 안내도 보인다.
   box.replaceChildren(...[chips, off ? h('p', { class: 'muted' }, ph) : null,
-    h('div', { class: 'in' }, ta, h('div', { class: 'row' }, trigger, settings, h('div', { class: 'sendbox' }, off ? null : h('span', { class: 'muted' }, 'Ctrl+Enter로 보내기'), main))), err].filter(Boolean));
+    h('div', { class: 'in' }, ta, h('div', { class: 'row' }, trigger, settings, h('div', { class: 'sendbox' }, off ? null : h('span', { class: 'muted' }, 'Enter로 보내기 · Shift+Enter 줄바꿈'), main))), err].filter(Boolean));
 }
 
 // 실행 중인 이슈만 1.5초마다 갱신. 끝나면 화면 전체를 다시 그린다.
