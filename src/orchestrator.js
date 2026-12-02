@@ -211,16 +211,17 @@ async function feedbackView(repo, state) {
   const proposals = Object.values(state.feedback ?? {}).filter((item) => item.repo.toLowerCase() === repo.toLowerCase());
   return reports.slice(0, 30).map(({ testStamp, ...report }) => {
     const proposal = proposals.findLast((item) => item.workRunId === report.id);
-    const related = proposal && reports.find((r) => r.feedbackId === proposal.id);
-    const proposed = proposal?.status === 'proposed';
+    const related = proposal && (reports.find((r) => r.retryOf === proposal.runId && r.feedbackId === proposal.id && r.retryOf)
+      ?? reports.find((r) => r.feedbackId === proposal.id));
+    let status = generationError(proposal) ? 'generation-error' : proposal?.status;
     const valid = visibleReport(chats, report) && report.ready && proposal?.key === reviewKey({ ...report, testStamp });
-    const status = proposal?.status === 'claimed' && !claims.has(proposal.id)
-      ? related ? 'started' : 'interrupted'
-      : proposed && !valid ? 'stale' : proposal?.status;
+    if (status === 'claimed' && !claims.has(proposal.id)) status = related ? 'started' : 'interrupted';
+    if (status === 'proposed' && !valid) status = 'stale';
+    if (['generation-error', 'generation-retry'].includes(status) && (!valid || !state.feedbackProjects?.[repo.toLowerCase()])) status = 'stale';
     const overlap = report.current ? [...new Set(reports.filter((other) => other.id !== report.id && other.current
       && visibleReport(chats, other)).flatMap((other) => other.files.filter((name) => report.files.includes(name))))] : [];
     return { ...report, overlap, proposal: proposal ? { id: proposal.id, action: proposal.action, reason: proposal.reason, prompt: proposal.prompt,
-      otherIssue: proposal.otherIssue, status, error: proposal.error, runId: proposal.runId ?? related?.id, runStatus: related?.status } : null };
+      otherIssue: proposal.otherIssue, status, error: proposal.error, runId: related?.id ?? proposal.runId, runStatus: related?.status } : null };
   });
 }
 
@@ -256,6 +257,8 @@ export function processFeedback() {
   return feedbackWorker;
 }
 
+const generationError = (item) => item?.status === 'generation-error' || (item?.status === 'error' && !item.prompt && !item.action);
+
 async function processEnabledFeedback() {
   const state = await read();
   if (closing || thinking) return;
@@ -270,9 +273,11 @@ async function processEnabledFeedback() {
       const settings = await read();
       if (closing || thinking) return;
       if (settings.feedbackProjects?.[repo] !== enabledAt) break;
-      if (!report.ready || !visibleReport(chats, report) || !report.updatedAt || report.updatedAt < enabledAt || settings.feedback?.[key]) continue;
+      const existing = settings.feedback?.[key];
+      if (!report.ready || !visibleReport(chats, report) || !report.updatedAt
+        || (existing ? existing.status !== 'generation-retry' : report.updatedAt < enabledAt)) continue;
       thinking = true;
-      const item = { id: randomUUID(), key, repo: report.repo, issue: report.issue, workId: report.workId,
+      const item = { id: existing?.id ?? randomUUID(), key, repo: report.repo, issue: report.issue, workId: report.workId,
         workRunId: report.id, verifyRunId: report.verified.id, planRunId: report.planRunId, testStamp: report.testStamp,
         at: new Date().toISOString(), provider: report.provider, model: report.model, effort: report.effort };
       try {
@@ -287,15 +292,33 @@ async function processEnabledFeedback() {
         item.costUsd = result.costUsd;
         Object.assign(item, parseFeedback(result.text, report, candidates));
       } catch (error) {
-        Object.assign(item, { status: 'error', error: mask(error.message) });
+        Object.assign(item, { status: 'generation-error', error: mask(error.message) });
       } finally { thinking = false; }
       if (closing) return;
-      await update((s) => { (s.feedback ??= {})[key] ??= item; });
+      await update((s) => {
+        s.feedback ??= {};
+        if (!s.feedback[key] || s.feedback[key].status === 'generation-retry') {
+          item.costUsd = (s.feedback[key]?.costUsd ?? 0) + (item.costUsd ?? 0);
+          s.feedback[key] = item;
+        }
+      });
     }
   }
 }
 
 export async function decideFeedback(repo, id, action) {
+  if (action === 'retry') return update(async (s) => {
+    const item = Object.values(s.feedback ?? {}).find((entry) => entry.id === id && entry.repo.toLowerCase() === repo.toLowerCase());
+    if (!item) throw new AgentError('자동 제안을 찾을 수 없습니다.', 404);
+    if (item.status === 'generation-retry') return { status: item.status };
+    if (!generationError(item) || !s.feedbackProjects?.[repo.toLowerCase()]) throw new AgentError('다시 요청할 수 없는 제안입니다.', 409);
+    const report = (await workReports(item.repo)).find((entry) => entry.id === item.workRunId);
+    const { chats } = await readSidebar();
+    if (!report?.ready || reviewKey(report) !== item.key || !visibleReport(chats, report)) throw new AgentError('보고 또는 대상 채팅이 바뀌었습니다.', 409);
+    item.status = 'generation-retry';
+    delete item.error;
+    return { status: item.status };
+  });
   if (action !== 'approve' && action !== 'reject') throw new AgentError('알 수 없는 동작입니다.');
   let ownsClaim = false;
   const item = await update((s) => {
@@ -325,8 +348,14 @@ export async function decideFeedback(repo, id, action) {
   try {
     await update((s) => {
       const proposal = s.feedback[item.key];
-      if (run) Object.assign(proposal, { status: 'started', runId: run.id });
-      else Object.assign(proposal, { status: failure.status === 409 ? 'stale' : 'error', error: mask(failure.message) });
+      if (run) {
+        Object.assign(proposal, { status: 'started', runId: run.id });
+        delete proposal.error;
+      } else {
+        const temporary = failure.code === 'run-unavailable'
+          || ['network', 'rate-limit', 'http', 'auth'].includes(failure.kind);
+        Object.assign(proposal, { status: temporary ? 'proposed' : 'stale', error: mask(failure.message) });
+      }
     });
   } finally { claims.delete(id); }
   if (failure) throw failure;
