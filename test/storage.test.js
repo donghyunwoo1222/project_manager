@@ -1,7 +1,7 @@
 // 기록 파일 처리 회귀 테스트: 임시 폴더(WORKPLACE_DATA)에서만 읽고 쓴다.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, copyFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, copyFile, rm, symlink } from 'node:fs/promises';
 import childProcess, { execFileSync, spawn } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
@@ -529,8 +529,8 @@ test('재시작 때 "서버 테스트 실행 중"으로 남은 기록은 오류�
   assert.match(w.runs[0].verification.note, /재시작/);
 });
 
-const mkRepo = async (pkgText) => { // pkgText: 커밋할 package.json 본문(null이면 package.json 없는 저장소)
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'wp-t-'));
+const mkRepo = async (pkgText, parent = os.tmpdir()) => { // pkgText: 커밋할 package.json 본문(null이면 package.json 없는 저장소)
+  const dir = await mkdtemp(path.join(parent, 'wp-t-'));
   execFileSync('git', ['init', '-q'], { cwd: dir });
   await writeFile(path.join(dir, pkgText === null ? 'README.md' : 'package.json'), pkgText ?? 'x');
   execFileSync('git', ['add', '-A'], { cwd: dir });
@@ -596,7 +596,12 @@ test('테스트 근거: 파일이 바뀌면 통과가 만료되고 명시적으�
 test('작업 폴더 정리는 확인한 깨끗한 worktree만 제거하고 브랜치와 기록을 유지한다', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => Response.json([]));
   const repo = 'o/cleanup';
-  const folder = await mkRepo(null);
+  const fixture = await mkdtemp(path.join(os.tmpdir(), 'wp-cleanup-'));
+  const physical = path.join(fixture, 'physical');
+  const alias = path.join(fixture, 'alias');
+  await mkdir(physical);
+  await symlink(physical, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const folder = await mkRepo(null, alias);
   execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/o/cleanup.git'], { cwd: folder });
   await setFolder(repo, folder);
   const base = path.join(path.dirname(folder), '.workplace-worktrees', path.basename(folder));
@@ -615,7 +620,7 @@ test('작업 폴더 정리는 확인한 깨끗한 worktree만 제거하고 브�
   }));
 
   const preview = (await listWorktreeCleanup(repo)).candidates;
-  assert.deepEqual(preview.filter((r) => r.eligible).map((r) => r.branch), ['issue-81']);
+  assert.deepEqual(preview.filter((r) => r.eligible).map((r) => r.branch), ['issue-81'], JSON.stringify(preview));
   assert.match(preview.find((r) => r.branch === 'issue-82').reason, /파일이 남아/);
   assert.match(preview.find((r) => r.branch === 'issue-83').reason, /작업 채팅/);
   await writeFile(path.join(clean, 'after-preview.txt'), 'after preview');

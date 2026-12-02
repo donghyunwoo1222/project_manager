@@ -330,16 +330,22 @@ function worktreeRoot(folder) {
 
 async function cleanupCandidates(repo, folder, chatPrefs) {
   const output = await git(folder, 'worktree', 'list', '--porcelain', '-z');
-  const records = (await allRecords()).filter((rec) => rec.repo.toLowerCase() === repo.toLowerCase());
+  const root = worktreeRoot(folder);
+  const canonical = (dir) => realpath(dir).catch(() => dir);
+  const canonicalRoot = await canonical(root);
+  const records = (await allRecords()).filter((rec) => rec.worktree && rec.repo.toLowerCase() === repo.toLowerCase());
+  const recordPaths = await Promise.all(records.map(async (record) => ({ record, dir: await canonical(record.worktree) })));
   const candidates = [];
   const liveProject = () => [...busy].some((key) => key.toLowerCase().startsWith(repo.toLowerCase() + '#'));
   for (const entry of output.split('\0\0')) {
     const lines = entry.split('\0');
     const cwd = lines[0]?.slice('worktree '.length);
     const branch = lines.find((line) => line.startsWith('branch refs/heads/'))?.slice('branch refs/heads/'.length);
-    if (!lines[0]?.startsWith('worktree ') || !branch || !/^issue-[0-9]+(?:-[a-z0-9-]+)?$/i.test(branch)
-      || path.relative(path.join(worktreeRoot(folder), branch), cwd) !== '') continue;
-    const record = records.find((rec) => rec.worktree && path.relative(rec.worktree, cwd) === '');
+    if (!lines[0]?.startsWith('worktree ') || !branch || !/^issue-[0-9]+(?:-[a-z0-9-]+)?$/i.test(branch)) continue;
+    // Git은 Windows 별칭으로 연결한 폴더도 실제 경로로 반환할 수 있다.
+    const checkout = await canonical(cwd);
+    if (path.relative(path.join(canonicalRoot, branch), checkout) !== '') continue;
+    const record = recordPaths.find(({ dir }) => path.relative(dir, checkout) === '')?.record;
     const visibility = record && chatPrefs[workKey(repo.toLowerCase(), record.issue.number, record.workId)]?.visibility;
     const source = record?.merged ? '병합된 작업' : visibility === 'archived' || visibility === 'deleted' ? '보관된 작업' : '연결된 작업 기록 없음';
     let reason = '';
