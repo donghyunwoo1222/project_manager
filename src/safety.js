@@ -5,7 +5,7 @@ const SECRET_ENV = /^(GITHUB_TOKEN|GH_TOKEN|GITHUB_PAT|GITHUB_ENTERPRISE_TOKEN|G
 /** 에이전트가 실행하는 명령(npm test 등)이 물려받는 환경변수에서 GitHub 토큰을 뺀다. */
 export const cleanEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !SECRET_ENV.test(k)));
 
-const TOKEN_RE = /(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/g;
+const TOKEN_RE = /(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/g;
 /** 실행 로그·대화에 토큰이 찍혀도 data/ 기록에는 남기지 않는다. */
 export const mask = (s) => String(s).replace(TOKEN_RE, '[가려짐]');
 
