@@ -107,7 +107,7 @@ export function followupProposal(runs) {
   const work = works.at(-1);
   const proposal = { verifyRunId: verification.id, workRunId: work.id };
   const stopped = (reason) => ({ ...proposal, reason });
-  if (works.filter((r) => r.kind === 'followup').length >= 3) return stopped('이 구현에서 후속 요청을 세 번 실행했습니다.');
+  if (works.filter((r) => r.kind === 'followup' && !r.retryOf).length >= 3) return stopped('이 구현에서 후속 요청을 세 번 실행했습니다.');
   if (verification.workRunId !== work.id || work.status !== 'done' || work.verification?.status === 'running') {
     return stopped('최신 작업 결과를 다시 검증해야 후속 요청을 제안할 수 있습니다.');
   }

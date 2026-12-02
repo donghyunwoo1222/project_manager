@@ -59,7 +59,7 @@ async function post(req, res, url) {
   }
   if (url.pathname === '/api/orchestrator/messages') return send(res, 200, await sendMessage({ repo, text: b.text }));
   if (url.pathname === '/api/orchestrator/feedback-settings') return send(res, 200, await setFeedbackEnabled(repo, b.enabled));
-  const feedback = /^\/api\/orchestrator\/feedback\/([a-f0-9-]{36})\/(approve|reject)$/.exec(url.pathname);
+  const feedback = /^\/api\/orchestrator\/feedback\/([a-f0-9-]{36})\/(approve|reject|retry)$/.exec(url.pathname);
   if (feedback) return send(res, 200, await decideFeedback(repo, feedback[1], feedback[2]));
   const workId = workstreamId(b.workId);
   if (url.pathname === '/api/workstreams') {

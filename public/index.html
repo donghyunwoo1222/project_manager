@@ -769,7 +769,8 @@ function intentCard(it) {
 }
 
 const REPORT_STATE = { proposed: '승인 대기', rejected: '거부함', claimed: '시작 중', started: '실행 시작됨',
-  stale: '다시 검토 필요', interrupted: '서버 재시작으로 승인 중단', informational: '참고 제안', error: '처리 오류' };
+  stale: '다시 검토 필요', interrupted: '서버 재시작으로 승인 중단', informational: '참고 제안', error: '처리 오류',
+  'generation-error': '제안을 만들지 못함', 'generation-retry': '제안 다시 요청 중' };
 
 function feedbackBoard() {
   const o = S.orch;
@@ -788,16 +789,16 @@ function feedbackBoard() {
     const open = h('button', { type: 'button', 'data-k': `feedback-open:${key}` }, '원본 작업 채팅');
     open.addEventListener('click', () => openIssue({ repo: report.repo, number: report.issue, workId: report.workId,
       title: report.title, url: `https://github.com/${report.repo}/issues/${report.issue}`, sub: [] }));
-    const controls = (proposal?.status === 'proposed' ? ['approve', 'reject'] : []).map((action) => {
+    const controls = (proposal?.status === 'proposed' ? ['approve', 'reject'] : proposal?.status === 'generation-error' ? ['retry'] : []).map((action) => {
       const button = h('button', { type: 'button', 'data-k': `feedback:${key}:${action}`,
-        ...(action === 'approve' ? { class: 'primary' } : {}) }, action === 'approve' ? '승인하고 실행' : '거부');
+        ...(action === 'approve' ? { class: 'primary' } : {}) }, action === 'approve' ? '승인하고 실행' : action === 'retry' ? '제안 다시 요청' : '거부');
       button.disabled = !!o.feedbackDecision;
       button.addEventListener('click', async () => {
         o.feedbackDecision = proposal.id;
         renderWelcome();
         try {
           await api.post(`/api/orchestrator/feedback/${proposal.id}/${action}`, { repo: report.repo });
-          say(action === 'approve' ? '원래 작업 채팅에서 후속 실행을 시작했습니다.' : '제안을 거부했습니다.');
+          say(action === 'approve' ? '원래 작업 채팅에서 후속 실행을 시작했습니다.' : action === 'retry' ? '제안을 다시 요청했습니다.' : '제안을 거부했습니다.');
         } catch (error) { toast(error.message); }
         finally { o.feedbackDecision = null; await Promise.all([loadOrch(), loadSessions()]); }
       });
