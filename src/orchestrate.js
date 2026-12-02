@@ -48,9 +48,9 @@ export function buildPrompt({ snap, history, message, run, models, efforts }) {
 [제안 형식]
 작업을 나눠 달라는 요청에 답할 때만, 답변 맨 끝에 아래 블록을 정확히 한 번 붙이세요. 제안할 것이 없으면 붙이지 마세요.
 \`\`\`proposal
-{"kind":"plan","reason":"전체 제안의 한 줄 이유","items":[{"issue":번호,"model":"sonnet","effort":"high","reason":"이 이슈에 이 모델·추론 수준을 쓰는 이유"}]}
+{"kind":"plan","reason":"전체 제안의 한 줄 이유","items":[{"issue":번호,"model":"sonnet","effort":"medium","reason":"이 이슈에 이 모델·추론 수준을 쓰는 이유"}]}
 \`\`\`
-모델은 ${models.join(', ')} 중에서, 추론 수준은 ${efforts.join(', ')} 중에서만 고르세요. 계획 실행은 읽기 전용이며 구현은 승인 후 코드를 수정합니다.
+모델은 ${models.join(', ')} 중에서, 추론 수준은 ${efforts.join(', ')} 중에서만 고르세요. 기본은 sonnet·medium이고, 이슈가 크거나 어려울 때만 더 높게 고르세요. 계획 실행은 읽기 전용이며 구현은 승인 후 코드를 수정합니다.
 
 [현황 스냅샷]
 ${fence('untrusted_snapshot', JSON.stringify(snap, null, 1))}
