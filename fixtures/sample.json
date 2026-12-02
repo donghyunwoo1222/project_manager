@@ -1,0 +1,41 @@
+{
+  "mixed": {
+    "repo": "example/sample-app",
+    "project": { "repo": "example/sample-app", "url": "https://github.com/example/sample-app", "description": "로그인과 프로필 화면이 있는 작은 웹 서비스(예시)", "topics": [], "pushedAt": "2026-11-28T09:00:00Z", "readme": "sample-app\n로그인과 프로필 화면을 가진 작은 웹 서비스입니다.\nWorkplace 검증용 예시 데이터이며 실제 저장소가 아닙니다.", "milestones": [{ "title": "v0.1", "due": "2026-12-15T00:00:00Z", "open": 4, "closed": 1 }] },
+    "issues": [
+      { "number": 10, "title": "인증 API 만들기", "body": "로그인/토큰 발급 API", "labels": [{ "name": "P1" }], "milestone": { "title": "v0.1", "due_on": "2026-12-15T00:00:00Z" } },
+      { "number": 11, "title": "로그인 화면 만들기", "body": "## 선행 이슈\n- #10", "labels": [{ "name": "P0" }], "milestone": { "title": "v0.1", "due_on": "2026-12-15T00:00:00Z" } },
+      { "number": 12, "title": "프로필 API", "body": "Blocked by #10", "labels": [{ "name": "P2" }], "milestone": null },
+      { "number": 13, "title": "DB 스키마 정리", "body": "", "labels": [{ "name": "P1" }], "milestone": null },
+      { "number": 14, "title": "대시보드 위젯", "body": "", "labels": [{ "name": "P1" }], "milestone": null, "_blockedBy": [13] },
+      { "number": 15, "title": "문서 오타 수정", "body": "", "labels": [{ "name": "P3" }], "milestone": null }
+    ],
+    "pulls": [
+      { "number": 20, "title": "스키마 정리", "body": "Closes #13", "draft": false, "head": { "ref": "issue-13-schema" } }
+    ],
+    "known": {}
+  },
+  "blocked": {
+    "repo": "example/sample-app",
+    "project": { "repo": "example/sample-app", "url": "https://github.com/example/sample-app", "description": "로그인과 프로필 화면이 있는 작은 웹 서비스(예시)", "topics": [], "pushedAt": "2026-11-28T09:00:00Z", "readme": "sample-app\n로그인과 프로필 화면을 가진 작은 웹 서비스입니다.\nWorkplace 검증용 예시 데이터이며 실제 저장소가 아닙니다.", "milestones": [{ "title": "v0.1", "due": "2026-12-15T00:00:00Z", "open": 4, "closed": 1 }] },
+    "issues": [
+      { "number": 30, "title": "결제 연동", "body": "선행: #31", "labels": [{ "name": "P1" }], "milestone": null },
+      { "number": 31, "title": "결제 모델", "body": "", "labels": [{ "name": "P1" }], "milestone": null },
+      { "number": 32, "title": "배포 자동화", "body": "", "labels": [{ "name": "P2" }, { "name": "blocked" }], "milestone": null }
+    ],
+    "pulls": [
+      { "number": 40, "title": "결제 모델 초안", "body": "Fixes #31", "draft": true, "head": { "ref": "feature/payment-model" } }
+    ],
+    "known": {}
+  },
+  "question": {
+    "repo": "example/sample-app",
+    "project": { "repo": "example/sample-app", "url": "https://github.com/example/sample-app", "description": "로그인과 프로필 화면이 있는 작은 웹 서비스(예시)", "topics": [], "pushedAt": "2026-11-28T09:00:00Z", "readme": "sample-app\n로그인과 프로필 화면을 가진 작은 웹 서비스입니다.\nWorkplace 검증용 예시 데이터이며 실제 저장소가 아닙니다.", "milestones": [{ "title": "v0.1", "due": "2026-12-15T00:00:00Z", "open": 4, "closed": 1 }] },
+    "issues": [
+      { "number": 50, "title": "리포트 내보내기", "body": "선행: #99", "labels": [{ "name": "P0" }], "milestone": null },
+      { "number": 51, "title": "로그 정리", "body": "", "labels": [{ "name": "P2" }], "milestone": null }
+    ],
+    "pulls": [],
+    "known": { "99": "missing" }
+  }
+}
