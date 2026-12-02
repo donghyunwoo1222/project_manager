@@ -203,6 +203,13 @@ h1[tabindex="-1"]:focus { outline: none; }
 .orch-stats { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .orch [tabindex]:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .orch .actions { align-items: center; }
+.feedback-board { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 14px; }
+.feedback-board > label { display: flex; align-items: center; gap: 8px; }
+.feedback-board input { width: 18px; height: 18px; }
+.feedback-board ol { list-style: none; padding: 0; display: grid; gap: 8px; }
+.feedback-board li { padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.feedback-board h4 { margin: 0 0 4px; }
+.feedback-board p { white-space: pre-wrap; }
 .orch .bot-msg .text { white-space: pre-wrap; word-break: break-word; margin: 4px 0; }
 .orch .msg.user { max-width: none; }
 .intent { border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px; margin: 8px 0; background: var(--bg); }
@@ -670,14 +677,17 @@ async function loadProject() {
 // ================= 오케스트레이터 (홈): 대화로 현황 판단 -> 분배안 제안 -> 사람이 승인해야만 실행 =================
 S.orch = { messages: [], intents: [], limits: null, model: null, busy: false, deciding: null, draft: '', picked: {}, stick: true, scroll: 0, error: '' };
 
-async function loadOrch() {
+async function loadOrch({ poll = false } = {}) {
   if (sample) return;
   try {
     const repo = store.get() || orchRepo();
     const d = await api.get(repo ? `/api/orchestrator?${new URLSearchParams({ repo })}` : '/api/orchestrator');
-    Object.assign(S.orch, { messages: d.messages, intents: d.intents, limits: d.limits, model: d.model, legacyMessages: d.legacyMessages ?? [], error: '' });
+    const signature = JSON.stringify(d);
+    if (poll && signature === S.orch.signature) return;
+    Object.assign(S.orch, { messages: d.messages, intents: d.intents, limits: d.limits, model: d.model,
+      legacyMessages: d.legacyMessages ?? [], reports: d.reports ?? [], feedbackEnabled: d.feedbackEnabled, signature, error: '' });
   }
-  catch (e) { S.orch.error = e.message; }
+  catch (e) { if (poll) return; S.orch.error = e.message; }
   if (!W) renderWelcome();
 }
 const orchRepo = () => S.todo?.repo ?? S.project?.repo;
@@ -758,6 +768,74 @@ function intentCard(it) {
   return h('div', { class: 'intent' }, kids);
 }
 
+const REPORT_STATE = { proposed: '승인 대기', rejected: '거부함', claimed: '시작 중', started: '실행 시작됨',
+  stale: '다시 검토 필요', interrupted: '서버 재시작으로 승인 중단', informational: '참고 제안', error: '처리 오류' };
+
+function feedbackBoard() {
+  const o = S.orch;
+  const toggle = h('input', { type: 'checkbox', 'data-k': 'feedback-toggle', 'aria-describedby': 'feedback-help' });
+  toggle.checked = !!o.feedbackEnabled;
+  toggle.disabled = o.feedbackUpdating || !orchRepo();
+  toggle.addEventListener('change', async () => {
+    o.feedbackUpdating = toggle.disabled = true;
+    try { await api.post('/api/orchestrator/feedback-settings', { repo: orchRepo(), enabled: toggle.checked }); }
+    catch (error) { toast(error.message); }
+    finally { o.feedbackUpdating = false; await loadOrch(); }
+  });
+  const rows = (o.reports ?? []).map((report) => {
+    const proposal = report.proposal;
+    const key = report.id;
+    const open = h('button', { type: 'button', 'data-k': `feedback-open:${key}` }, '원본 작업 채팅');
+    open.addEventListener('click', () => openIssue({ repo: report.repo, number: report.issue, workId: report.workId,
+      title: report.title, url: `https://github.com/${report.repo}/issues/${report.issue}`, sub: [] }));
+    const controls = (proposal?.status === 'proposed' ? ['approve', 'reject'] : []).map((action) => {
+      const button = h('button', { type: 'button', 'data-k': `feedback:${key}:${action}`,
+        ...(action === 'approve' ? { class: 'primary' } : {}) }, action === 'approve' ? '승인하고 실행' : '거부');
+      button.disabled = !!o.feedbackDecision;
+      button.addEventListener('click', async () => {
+        o.feedbackDecision = proposal.id;
+        renderWelcome();
+        try {
+          await api.post(`/api/orchestrator/feedback/${proposal.id}/${action}`, { repo: report.repo });
+          say(action === 'approve' ? '원래 작업 채팅에서 후속 실행을 시작했습니다.' : '제안을 거부했습니다.');
+        } catch (error) { toast(error.message); }
+        finally { o.feedbackDecision = null; await Promise.all([loadOrch(), loadSessions()]); }
+      });
+      return button;
+    });
+    const verified = report.verified;
+    const prior = document.querySelector(`[data-feedback-report="${CSS.escape(key)}"]`);
+    const details = h('details', { 'data-feedback-report': key, 'data-feedback-status': proposal?.status ?? '' },
+      h('summary', {}, '보고 근거와 실행 대상'),
+      h('p', {}, report.summary || '에이전트 요약이 없습니다.'),
+      report.cwd ? h('p', {}, '작업 폴더 ', h('code', {}, report.cwd)) : null,
+      report.test?.note ? h('p', { class: 'muted' }, report.test.note) : null,
+      ...(verified?.criteria ?? []).filter((item) => item.status === 'unmet')
+        .map((item) => h('p', {}, '미충족 · ', item.text)),
+      report.filesTruncated ? h('p', { class: 'muted' }, '파일 겹침 비교는 처음 100개 경로를 기준으로 합니다.') : null);
+    details.open = prior && prior.dataset.feedbackStatus === (proposal?.status ?? '') ? prior.open : proposal?.status === 'proposed';
+    return h('li', {},
+      h('h4', {}, `#${report.issue} · ${report.workName ?? report.title}`),
+      h('p', { class: 'muted' },
+        `작업 ${STATUS[report.status] ?? report.status} · 서버 테스트 ${{ passed: '통과', failed: '실패', stale: '재실행 필요', none: '실행 근거 없음', error: '오류', timeout: '시간 초과' }[report.test?.status] ?? '결과 없음'} · ${verified ? (verified.status === 'done' ? '검증 완료' : '검증 ' + (STATUS[verified.status] ?? verified.status)) : '검증 대기'}`),
+      report.overlap.length ? h('p', { class: 'muted' }, '다른 작업과 겹치는 변경 경로 · ', report.overlap.join(', ')) : null,
+      report.stopReason ? h('p', {}, report.stopReason) : null,
+      details,
+      proposal ? h('div', {},
+        h('b', {}, REPORT_STATE[proposal.status] ?? proposal.status),
+        h('p', {}, proposal.otherIssue ? `#${proposal.otherIssue} 우선 검토 · ${proposal.reason}` : proposal.reason),
+        proposal.prompt ? h('p', {}, proposal.prompt) : null,
+        proposal.error ? h('p', { class: 'err-text' }, proposal.error) : null,
+        proposal.runStatus ? h('p', { class: 'muted' }, `후속 실행 ${STATUS[proposal.runStatus] ?? proposal.runStatus}`) : null) : null,
+      h('div', { class: 'actions' }, open, ...controls));
+  });
+  return h('section', { class: 'feedback-board', 'aria-labelledby': 'feedback-title' },
+    h('h3', { id: 'feedback-title' }, '작업 보고'),
+    h('label', {}, toggle, '이 프로젝트의 자동 제안'),
+    h('p', { class: 'muted', id: 'feedback-help' }, '설정을 켠 뒤 새로 검증된 작업은 모델 비용을 사용해 다음 지시를 제안합니다.'),
+    rows.length ? h('ol', {}, rows) : h('p', { class: 'muted' }, '아직 완료된 구현 보고가 없습니다.'));
+}
+
 function orchCard() {
   const o = S.orch;
   const legacy = o.legacyMessages?.length ? h('details', {},
@@ -796,7 +874,7 @@ function orchCard() {
       lim ? h('span', {}, `오늘 비용 약 $${lim.spentUsd.toFixed(2)} / $${lim.dailyUsd}`) : null) : null,
     o.error ? h('p', { class: 'err-text' }, `오케스트레이터 정보를 읽지 못했습니다: ${o.error}`) : null,
     th, legacy, h('div', { class: 'actions' }, chip('지금 상황 어때?'), chip('병렬로 시작할 이슈 나눠줘')),
-    ta, h('div', { class: 'actions' }, send, h('span', { class: 'muted' }, 'Ctrl+Enter로 보내기')));
+    ta, h('div', { class: 'actions' }, send, h('span', { class: 'muted' }, 'Ctrl+Enter로 보내기')), feedbackBoard());
 }
 
 // ================= 빈 화면(홈): 지금 판단할 것 =================
@@ -1633,6 +1711,13 @@ setInterval(async () => {
   } catch { /* 다음 주기에 */ }
 }, 1500);
 setInterval(loadSessions, 3000);
+setInterval(async () => {
+  const o = S.orch;
+  if (sample || document.hidden || W || S.newChat || S.projectsOpen || o.busy || o.deciding || o.feedbackUpdating || o.feedbackDecision || o.polling) return;
+  o.polling = true;
+  try { await loadOrch({ poll: true }); }
+  finally { o.polling = false; }
+}, 5000);
 
 // ================= 설정 =================
 $('newWorkChat').addEventListener('click', openChatDraft);
