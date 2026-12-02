@@ -26,7 +26,7 @@ const KINDS = ['plan', 'implement', 'followup', 'verify'];
 // 헤드리스에서는 허용 목록 밖의 명령을 물어볼 수 없어 거부된다. 읽기·수정·테스트·git 커밋과 origin 푸시·PR 생성만 허용한다(머지는 제외).
 export const ALLOWED = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)',
   'Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git push origin:*)', 'Bash(git push -u origin:*)', 'Bash(gh pr create:*)',
-  'Bash(npm test:*)', 'Bash(npm run test:*)', 'Bash(npm run lint:*)', 'Bash(npm run build:*)', 'Bash(pytest:*)', 'Bash(python -m pytest:*)'];
+  'Bash(npm ci:*)', 'Bash(npm test:*)', 'Bash(npm run test:*)', 'Bash(npm run lint:*)', 'Bash(npm run build:*)', 'Bash(pytest:*)', 'Bash(python -m pytest:*)'];
 // 시험으로 확인함: git diff/log/show는 --output=<경로>로 임의 파일을 쓸 수 있어 막고, 에이전트가 자기 권한 설정(.claude)이나 .git을 고치는 것도 막는다.
 // 푸시는 이슈 브랜치만: 강제·삭제·미러·기본 브랜치 푸시와 다른 저장소로의 PR은 막는다(최종 방어선은 GitHub 브랜치 보호).
 export const DENIED = ['Bash(git push*--force*)', 'Bash(git push*-f *)', 'Bash(git push*--delete*)', 'Bash(git push*--mirror*)',
