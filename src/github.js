@@ -81,7 +81,7 @@ export async function fetchBranchPr(repo, branch) {
 export async function fetchIssue(repo, number) {
   const i = await get(`/repos/${repo}/issues/${number}`);
   if (i.pull_request) throw new GitHubError('not-issue', `#${number}은(는) 이슈가 아니라 PR입니다.`);
-  return { number: i.number, title: i.title, body: i.body ?? '', url: `https://github.com/${repo}/issues/${i.number}` };
+  return { number: i.number, title: i.title, state: i.state, body: i.body ?? '', url: `https://github.com/${repo}/issues/${i.number}` };
 }
 
 /** 프로젝트가 무엇인지 보여줄 개요: 설명, README 요약, 열린 마일스톤, 마지막 푸시. */

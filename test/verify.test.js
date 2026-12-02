@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pickTestCommand, tail, buildVerifyPrompt, parseVerdict, reconcileVerdict } from '../src/verify.js';
+import { pickTestCommand, tail, buildVerifyPrompt, parseVerdict, reconcileVerdict, identifyCriteria, followupProposal } from '../src/verify.js';
 
 test('pickTestCommand: scripts.test만 인정하고, 기본값(no test specified)·깨진 JSON은 없음', () => {
   assert.equal(pickTestCommand('{"scripts":{"test":"node --test"}}'), 'node --test');
@@ -45,6 +45,45 @@ test('parseVerdict: 마지막 블록을 읽고 값을 정리하며, 없거나 �
   assert.equal(parseVerdict('```verdict\n{"verdict":"대성공"}\n```').verdict.verdict, 'unknown'); // 모르는 판정값
 });
 
+test('identifyCriteria: 기존 기준 ID와 표시 문구를 유지하고 중복 판정 충돌은 판단 보류로 표시한다', () => {
+  const prior = identifyCriteria([{ text: '화면 고침', status: 'unmet' }], []);
+  const [newResult] = identifyCriteria([
+    { id: prior[0].id, text: '화면 수정', status: 'unmet' },
+    { text: '화면 고침', status: 'met' },
+  ], prior);
+  assert.equal(newResult.id, prior[0].id);
+  assert.equal(newResult.text, '화면 고침');
+  assert.equal(newResult.status, 'unknown');
+});
+
+const work = (id, kind = 'followup') => ({ id, kind, status: 'done', sessionId: 'implementation-session' });
+const report = (id, workRunId, { criterion = 'A', status = 'unmet', scope = false } = {}) => ({
+  id, kind: 'verify', status: 'done', workRunId, reviewSnapshot: 'snapshot',
+  verdict: { criteria: [{ id: criterion, text: criterion, status }], scopeChange: { needed: scope } },
+});
+
+test('followupProposal: 반복 검증을 중복으로 세지 않고, 최신 결과의 미충족만 제안한다', () => {
+  const initial = [work('i', 'implement'), report('v1', 'i'), report('v2', 'i')];
+  const proposal = followupProposal(initial);
+  assert.equal(proposal.verifyRunId, 'v2');
+  assert.deepEqual(proposal.criteria.map((c) => c.id), ['A']);
+  assert.match(followupProposal([...initial, work('f1')]).reason, /다시 검증/);
+  assert.equal(followupProposal([...initial, work('f1'), report('v3', 'f1', { status: 'unknown' })]), null);
+  assert.match(followupProposal([initial[0], report('legacy', undefined)]).reason, /다시 검증/);
+  assert.match(followupProposal([initial[0], { ...report('older', 'i'), reviewSnapshot: undefined }]).reason, /새 검증/);
+});
+
+test('followupProposal: 같은 기준의 연속 미충족, 세 번의 후속 실행, 범위 변경에서 중단한다', () => {
+  const initial = [work('i', 'implement'), report('v1', 'i')];
+  const second = [...initial, work('f1'), report('v2', 'f1')];
+  assert.match(followupProposal(second).reason, /연속 두 작업 결과/);
+  const interrupted = [...initial, work('f0'), report('v0', 'f0', { status: 'unknown' }), work('f1'), report('v2', 'f1')];
+  assert.equal(followupProposal(interrupted).criteria[0].id, 'A');
+  assert.match(followupProposal([...initial, work('f1'), work('f2'), work('f3'), report('v3', 'f3')]).reason, /세 번/);
+  assert.match(followupProposal([...initial, work('f1'), work('f2'), { ...work('f3'), status: 'failed' }]).reason, /세 번/);
+  assert.match(followupProposal([initial[0], report('scope', 'i', { scope: true })]).reason, /범위 변경/);
+});
+
 test('reconcileVerdict: 근거가 받쳐 주지 않으면 pass를 낮추고, 이유를 남긴다', () => {
   const pass = { verdict: 'pass', criteria: [{ text: 'A', status: 'met', evidence: '' }], scopeChange: { needed: false, reason: '' } };
   assert.equal(reconcileVerdict(pass, { tests: { status: 'passed' } }).verdict, 'pass');
@@ -52,6 +91,7 @@ test('reconcileVerdict: 근거가 받쳐 주지 않으면 pass를 낮추고, 이
   assert.equal(failedTests.verdict, 'partial');
   assert.match(failedTests.caveats[0], /테스트가 통과하지 못해/);
   assert.equal(reconcileVerdict(pass, { tests: { status: 'timeout' } }).verdict, 'partial');
+  assert.equal(reconcileVerdict(pass, { tests: { status: 'stale' } }).verdict, 'partial');
   const unmet = reconcileVerdict({ ...pass, criteria: [{ text: 'A', status: 'unmet', evidence: '' }] }, { tests: { status: 'passed' } });
   assert.equal(unmet.verdict, 'partial');
   assert.match(reconcileVerdict(pass, { tests: { status: 'none' } }).caveats.join(), /테스트 명령을 찾지 못했습니다/);

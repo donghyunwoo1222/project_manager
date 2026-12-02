@@ -29,9 +29,22 @@ const update = (fn) => serial(FILE, async () => { const s = await read(); const 
 // 오케스트레이터 호출 비용도 하루 상한에 합친다
 registerCostSource(async (since) => (await read()).messages.reduce((sum, m) => sum + (m.at >= since ? m.costUsd ?? 0 : 0), 0));
 
-export async function getOrchestrator() {
+const byRepo = (items, repo) => items.filter((item) => item.repo?.toLowerCase() === repo.toLowerCase());
+const keepRecent = (items, limit) => {
+  const totals = new Map();
+  return [...items].reverse().filter((item) => {
+    const repo = item.repo?.toLowerCase();
+    const count = (totals.get(repo) ?? 0) + 1;
+    totals.set(repo, count);
+    return count <= limit;
+  }).reverse();
+};
+
+export async function getOrchestrator(repo) {
   const s = await read();
-  return { messages: s.messages.slice(-50), intents: s.intents.slice(-20), limits: await limits(), model: { model: RUN.model, effort: RUN.effort } };
+  return { repo, messages: byRepo(s.messages, repo).slice(-50), intents: byRepo(s.intents, repo).slice(-20),
+    legacyMessages: s.messages.filter((message) => !message.repo).slice(-50),
+    limits: await limits(), model: { model: RUN.model, effort: RUN.effort } };
 }
 
 /** `claude -p` 한 번 호출. 도구 없음, 빈 폴더, 호출당 비용 상한. 글과 실제 모델·비용을 돌려준다. */
@@ -75,11 +88,13 @@ export async function sendMessage({ repo, text }) {
   try {
     await assertBudget();
     const [raw, { sessions }, lim, folder] = await Promise.all([fetchRaw(repo), listSessions(), limits(), getFolder(repo)]);
-    raw.active = sessions.filter((s) => s.repo === repo && s.stage !== 'done').map((s) => s.number);
+    const readyPlans = new Map(sessions.filter((s) => s.repo === repo && !s.workId && s.planRunId).map((s) => [s.number, s.planRunId]));
+    const implementation = recommend(raw).queue.filter((q) => q.state === 'ready' && !q.unclear.length && readyPlans.has(q.number)).slice(0, 20);
+    raw.active = sessions.filter((s) => s.repo === repo && s.stage !== 'done' && s.stage !== 'new').map((s) => s.number);
     const rec = recommend(raw);
-    const snap = snapshot({ repo, rec, sessions, limits: lim });
+    const snap = snapshot({ repo, rec, sessions: byRepo(sessions, repo), limits: lim, implementation });
     const state = await read();
-    const out = await runClaude(buildPrompt({ snap, history: state.messages, message, run: RUN, models: MODELS, efforts: EFFORTS }));
+    const out = await runClaude(buildPrompt({ snap, history: byRepo(state.messages, repo), message, run: RUN, models: MODELS, efforts: EFFORTS }));
     const { reply, proposal, parseError } = parseProposal(out.text);
 
     let intent = null;
@@ -87,22 +102,32 @@ export async function sendMessage({ repo, text }) {
     if (parseError) notes.push('제안 블록을 읽지 못해 제안으로 만들지 않았습니다.');
     if (proposal) {
       // 로컬 폴더가 없으면 시작할 수 없으므로 자리를 0으로 보고 걸러낸다
-      const v = validateItems(proposal.items, { queue: rec.queue, free: folder ? lim.free : 0, models: MODELS, efforts: EFFORTS });
+      const implementing = proposal.kind === 'implement';
+      const v = validateItems(proposal.items, { queue: implementing ? implementation : rec.queue, free: folder ? lim.free : 0, models: MODELS, efforts: EFFORTS });
+      if (implementing) {
+        const items = await Promise.all(v.accepted.map(async (item) => {
+          const work = await getWork(repo, item.issue);
+          if (work.summary.planRunId === readyPlans.get(item.issue)) return { ...item, plan: work.plan };
+          v.rejected.push({ issue: item.issue, why: '그 사이 계획이 바뀌었거나 작업이 시작됨' });
+          return null;
+        }));
+        v.accepted = items.filter(Boolean);
+      }
       if (!folder) notes.push(`${repo}의 로컬 폴더가 연결되어 있지 않아 시작할 수 없습니다. 이슈를 열어 폴더를 먼저 연결하세요.`);
       if (v.rejected.length) notes.push(`서버 규칙으로 걸러진 항목: ${v.rejected.map((r) => `#${r.issue ?? '?'} (${r.why})`).join(', ')}`);
       if (v.accepted.length) {
-        intent = { id: randomUUID(), createdAt: new Date().toISOString(), status: 'proposed', repo, reason: proposal.reason, items: v.accepted, rejected: v.rejected,
+        intent = { id: randomUUID(), createdAt: new Date().toISOString(), status: 'proposed', repo, kind: proposal.kind, reason: proposal.reason, items: v.accepted, rejected: v.rejected,
           source: { requestedModel: RUN.model, actualModel: out.actualModel, costUsd: out.costUsd } };
       }
     }
     const now = new Date().toISOString();
-    const user = { id: randomUUID(), role: 'user', text: message, at: now };
-    const bot = { id: randomUUID(), role: 'assistant', text: reply || '(응답 없음)', at: now, model: { requested: RUN.model, actual: out.actualModel }, costUsd: out.costUsd, intentId: intent?.id ?? null, notes };
+    const user = { id: randomUUID(), role: 'user', repo, text: message, at: now };
+    const bot = { id: randomUUID(), role: 'assistant', repo, text: reply || '(응답 없음)', at: now, model: { requested: RUN.model, actual: out.actualModel }, costUsd: out.costUsd, intentId: intent?.id ?? null, notes };
     await update((s) => {
       s.messages.push(user, bot);
       if (intent) s.intents.push(intent);
-      s.messages = s.messages.slice(-200);
-      s.intents = s.intents.slice(-50);
+      s.messages = keepRecent(s.messages, 200);
+      s.intents = keepRecent(s.intents, 50);
     });
     return { message: bot, intent };
   } finally { thinking = false; }
@@ -122,14 +147,26 @@ export async function decideIntent(id, action, selected) {
     if (intent.status !== 'proposed') throw new AgentError(`이미 처리된 제안입니다(${intent.status}).`, 409);
     intent.decidedAt = new Date().toISOString();
     if (action === 'reject') { intent.status = 'rejected'; return intent; }
-    const pick = Array.isArray(selected) ? new Set(selected.map(Number)) : null;
+    const kind = intent.kind ?? 'plan';
+    if (kind === 'implement' && (!Array.isArray(selected) || !selected.some((n) => intent.items.some((it) => it.issue === n)))) {
+      throw new AgentError('구현할 이슈를 하나 이상 선택하세요.');
+    }
+    const pick = Array.isArray(selected) ? new Set(kind === 'implement' ? selected : selected.map(Number)) : null;
+    const ready = kind === 'implement' ? new Set(recommend(await fetchRaw(intent.repo)).queue
+      .filter((q) => q.state === 'ready' && !q.unclear.length).map((q) => q.number)) : null;
     intent.results = [];
     for (const it of intent.items) {
       if (pick && !pick.has(it.issue)) { intent.results.push({ issue: it.issue, skipped: '선택하지 않음' }); continue; }
       try {
-        if ((await getWork(intent.repo, it.issue)).runs.length) { intent.results.push({ issue: it.issue, error: '그 사이 이 이슈에 실행 기록이 생겨 건너뜀' }); continue; }
+        const work = await getWork(intent.repo, it.issue);
+        if (kind === 'plan' && work.runs.length) throw new AgentError('그 사이 이 이슈에 실행 기록이 생겨 건너뜀', 409);
+        if (kind === 'implement') {
+          if (!ready.has(it.issue)) throw new AgentError('현재 구현을 시작할 수 없는 이슈입니다.', 409);
+          if (!it.plan?.runId || work.summary.planRunId !== it.plan.runId) throw new AgentError('계획이나 작업 상태가 바뀌었습니다. 새 제안을 요청하세요.', 409);
+        }
         const issue = await fetchIssue(intent.repo, it.issue);
-        const r = await startRun({ repo: intent.repo, issue, kind: 'plan', model: it.model, effort: it.effort, reason: `${it.reason} (오케스트레이터 제안, 사용자 승인)`, text: '', intentId: intent.id });
+        if (kind === 'implement' && issue.state !== 'open') throw new AgentError('이 이슈가 닫혀 건너뜁니다.', 409);
+        const r = await startRun({ repo: intent.repo, issue, kind, planRunId: it.plan?.runId, model: it.model, effort: it.effort, reason: `${it.reason} (오케스트레이터 제안, 사용자 승인)`, text: '', intentId: intent.id });
         intent.results.push({ issue: it.issue, runId: r.id });
       } catch (e) { intent.results.push({ issue: it.issue, error: e.message }); }
     }

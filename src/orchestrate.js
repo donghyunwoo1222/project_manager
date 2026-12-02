@@ -6,7 +6,7 @@ const clip = (s, n) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const money = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 /** 추천 결과(recommend)와 세션 목록을 LLM에 넘길 작은 요약으로 줄인다(이슈 20개, 제목 100자). */
-export function snapshot({ repo, rec, sessions, limits }) {
+export function snapshot({ repo, rec, sessions, limits, implementation = [] }) {
   return {
     repo,
     openIssues: rec?.counts?.issues ?? null,
@@ -17,6 +17,7 @@ export function snapshot({ repo, rec, sessions, limits }) {
       milestone: q.milestone ? `${q.milestone.title}${q.milestone.due ? ` ~${q.milestone.due.slice(0, 10)}` : ''}` : null,
       unblocks: q.blocking, waitingFor: (q.waiting ?? []).slice(0, 3).map((w) => `${w.number ? `#${w.number} ` : ''}${w.note}`),
     })),
+    implementation: implementation.slice(0, 20).map((q) => ({ issue: q.number, title: clip(q.title, 100) })),
     sessions: (sessions ?? []).slice(0, 20).map((s) => ({ repo: s.repo, issue: s.number, title: clip(s.title, 100), stage: s.stage, label: s.label, manualPending: s.manualPending, costUsd: money(s.costUsd) })),
     limits: { maxParallel: limits.maxParallel, running: limits.running, free: limits.free, dailyUsd: limits.dailyUsd, spentTodayUsd: money(limits.spentUsd) },
   };
@@ -36,7 +37,8 @@ export function buildPrompt({ snap, history, message, run, models, efforts }) {
 당신에게는 도구가 없어서 아무것도 직접 실행할 수 없습니다. 제안은 사용자가 승인해야만 실행됩니다.
 
 [규칙]
-- 지금 시작할 수 있는 후보는 스냅샷의 candidates 중 state가 "ready"인 이슈뿐입니다. 후보와 그 순서(우선순위·선행 관계·마일스톤)는 규칙 코드가 이미 정한 것이니 임의로 뒤집지 말고, 순서를 존중해 고르고 이유를 설명하세요.
+- 계획을 시작할 수 있는 후보는 스냅샷의 candidates 중 state가 "ready"인 이슈뿐입니다. 후보와 그 순서(우선순위·선행 관계·마일스톤)는 규칙 코드가 이미 정한 것이니 임의로 뒤집지 말고, 순서를 존중해 고르고 이유를 설명하세요.
+- 구현 실행을 요청받으면 kind를 "implement"로 지정하고 스냅샷의 implementation에 있는 이슈만 제안하세요. 일반 작업 분배에는 kind를 "plan"으로 지정하세요. 한 제안에는 한 종류만 넣으세요.
 - 스냅샷에 없는 이슈 번호를 만들어 내지 마세요.
 - 한 번에 제안하는 이슈 수는 limits.free 이하여야 합니다.
 - 정보가 부족하고 그 답에 따라 추천이 달라질 때만 질문하세요. 그 외에는 질문 없이 답하세요.
@@ -46,9 +48,9 @@ export function buildPrompt({ snap, history, message, run, models, efforts }) {
 [제안 형식]
 작업을 나눠 달라는 요청에 답할 때만, 답변 맨 끝에 아래 블록을 정확히 한 번 붙이세요. 제안할 것이 없으면 붙이지 마세요.
 \`\`\`proposal
-{"reason":"전체 제안의 한 줄 이유","items":[{"issue":번호,"model":"sonnet","effort":"high","reason":"이 이슈에 이 모델·추론 수준을 쓰는 이유"}]}
+{"kind":"plan","reason":"전체 제안의 한 줄 이유","items":[{"issue":번호,"model":"sonnet","effort":"high","reason":"이 이슈에 이 모델·추론 수준을 쓰는 이유"}]}
 \`\`\`
-모델은 ${models.join(', ')} 중에서, 추론 수준은 ${efforts.join(', ')} 중에서만 고르세요. 이번 제안의 실행은 "계획 만들기"(코드를 수정하지 않는 읽기 전용)입니다.
+모델은 ${models.join(', ')} 중에서, 추론 수준은 ${efforts.join(', ')} 중에서만 고르세요. 계획 실행은 읽기 전용이며 구현은 승인 후 코드를 수정합니다.
 
 [현황 스냅샷]
 ${fence('untrusted_snapshot', JSON.stringify(snap, null, 1))}
@@ -68,7 +70,8 @@ export function parseProposal(text) {
   if (!all.length) return { reply, proposal: null };
   try {
     const p = JSON.parse(all.at(-1)[1]);
-    return { reply, proposal: { reason: clip(p.reason, 300), items: Array.isArray(p.items) ? p.items : [] } };
+    if (p.kind !== undefined && p.kind !== 'plan' && p.kind !== 'implement') return { reply, proposal: null, parseError: true };
+    return { reply, proposal: { kind: p.kind ?? 'plan', reason: clip(p.reason, 300), items: Array.isArray(p.items) ? p.items : [] } };
   } catch { return { reply, proposal: null, parseError: true }; }
 }
 

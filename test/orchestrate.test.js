@@ -12,8 +12,9 @@ const ctx = { queue, free: 2, models: ['sonnet', 'opus'], efforts: ['low', 'high
 
 test('snapshot: 이슈는 20개, 제목은 100자로 줄이고 한도를 함께 담는다', () => {
   const many = Array.from({ length: 30 }, (_, i) => ({ number: i + 1, title: 'x'.repeat(300), state: 'ready', blocking: [], waiting: [] }));
-  const s = snapshot({ repo: 'o/a', rec: { queue: many, counts: { issues: 30, prs: 1 }, pick: { number: 1 } }, sessions: [], limits });
+  const s = snapshot({ repo: 'o/a', rec: { queue: many, counts: { issues: 30, prs: 1 }, pick: { number: 1 } }, sessions: [], limits, implementation: many });
   assert.equal(s.candidates.length, 20);
+  assert.deepEqual(s.implementation, s.candidates.map(({ issue, title }) => ({ issue, title })));
   assert.equal(s.candidates[0].title.length, 100);
   assert.equal(s.recommendedIssue, 1);
   assert.deepEqual(s.limits, { maxParallel: 3, running: 1, free: 2, dailyUsd: 10, spentTodayUsd: 1.23 });
@@ -37,6 +38,9 @@ test('parseProposal: 마지막 proposal 블록을 떼어 내고, 깨졌거나 �
   const ok = parseProposal('이렇게 나눕니다.\n```proposal\n{"reason":"병렬","items":[{"issue":10,"model":"sonnet","effort":"low","reason":"작음"}]}\n```');
   assert.equal(ok.reply, '이렇게 나눕니다.');
   assert.equal(ok.proposal.items[0].issue, 10);
+  assert.equal(ok.proposal.kind, 'plan');
+  assert.equal(parseProposal('```proposal\n{"kind":"implement","items":[]}\n```').proposal.kind, 'implement');
+  assert.equal(parseProposal('```proposal\n{"kind":"unknown","items":[]}\n```').parseError, true);
   assert.equal(parseProposal('그냥 답변').proposal, null);
   const broken = parseProposal('답\n```proposal\n{깨진 json\n```');
   assert.equal(broken.proposal, null);

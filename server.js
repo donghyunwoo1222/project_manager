@@ -1,12 +1,16 @@
 import http from 'node:http';
+import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { fetchRaw, fetchProject, fetchIssue, parseRepo, GitHubError } from './src/github.js';
 import { recommend } from './src/recommend.js';
-import { AgentError, MODELS, EFFORTS, getWork, getRun, listSessions, setFolder, setCheck, confirm, startRun, stopRun, recoverOrphans, shutdown } from './src/agent.js';
+import { AgentError, MODELS, EFFORTS, PROVIDERS, connectedProjects, createWorkstream, startChat, renameWorkstream, forkWorkstream, assertChatIdle, listWorktreeCleanup, cleanupWorktree, rerunWorkTests, TEST_PROFILES, testProfiles, setTestProfile, retryInCodex, getWork, getRun, listSessions, setFolder, setCheck, confirm, startRun, stopRun, recoverOrphans, shutdown } from './src/agent.js';
+import { DATA, readJson as readStore, atomicWrite, serial } from './src/store.js';
+import { sidebarKey, readSidebar, changeSidebar } from './src/chat-sidebar.js';
 import { getOrchestrator, sendMessage, decideIntent } from './src/orchestrator.js';
 
 const PORT = process.env.PORT ?? 4177;
 const DEFAULT_REPO = process.env.WORKPLACE_REPO ?? 'donghyunwoo1222/project_manager';
+const catalog = path.join(DATA, 'project-catalog.json');
 const samples = JSON.parse(await readFile(new URL('./fixtures/sample.json', import.meta.url)));
 
 const send = (res, status, body, type = 'application/json; charset=utf-8') => {
@@ -21,6 +25,11 @@ const readJson = (req) => new Promise((ok, bad) => {
   req.on('data', (c) => { s += c; if (s.length > 1e6) { bad(new AgentError('요청이 너무 큽니다.', 413)); req.destroy(); } });
   req.on('end', () => { try { ok(JSON.parse(s || '{}')); } catch { bad(new AgentError('JSON 형식이 아닙니다.')); } });
 });
+const workstreamId = (value) => {
+  if (value == null) return undefined;
+  if (typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)) return value;
+  throw new AgentError('작업 분기 ID가 올바르지 않습니다.');
+};
 const issueNo = (v) => (/^\d{1,9}$/.test(String(v)) ? +v : null);
 
 // 에이전트/폴더 API. 파일을 바꾸는 요청이라 같은 출처의 JSON 요청만 받는다.
@@ -32,21 +41,79 @@ async function post(req, res, url) {
   // 오케스트레이터 제안의 승인/거부: 사람이 누른 요청만 이 경로로 온다(오케스트레이터에는 도구가 없어 이 API를 부를 수 없다)
   const intent = /^\/api\/intents\/([\w-]+)\/(approve|reject)$/.exec(url.pathname);
   if (intent) return send(res, 200, await decideIntent(intent[1], intent[2], b.selected));
+  if (url.pathname === '/api/chat-sidebar' && b.action === 'create-section') return send(res, 201, await changeSidebar(null, b.action, b));
   const repo = parseRepo(b.repo);
   if (!repo) return fail(res, 400, 'bad-repo', '저장소 형식이 올바르지 않습니다.');
+  if (url.pathname === '/api/worktrees/cleanup') {
+    return send(res, 200, await cleanupWorktree(repo, b.branch, (await readSidebar()).chats));
+  }
+  if (url.pathname === '/api/test-profile') return send(res, 200, { profile: await setTestProfile(repo, b.profile) });
+  if (url.pathname === '/api/projects') {
+    const project = await fetchProject(repo);
+    await serial(catalog, async () => {
+      const saved = await readStore(catalog, []);
+      if (saved.some((name) => name.toLowerCase() === project.repo.toLowerCase())) return;
+      await atomicWrite(catalog, [...saved, project.repo]);
+    });
+    return send(res, 201, { repo: project.repo });
+  }
   if (url.pathname === '/api/orchestrator/messages') return send(res, 200, await sendMessage({ repo, text: b.text }));
+  const workId = workstreamId(b.workId);
+  if (url.pathname === '/api/workstreams') {
+    const n = issueNo(b.issue);
+    if (!n) return fail(res, 400, 'bad-issue', '이슈 번호가 올바르지 않습니다.');
+    const issue = await fetchIssue(repo, n);
+    const result = b.message === undefined ? await createWorkstream(repo, issue, b.name, b.scope)
+      : await startChat(repo, issue, b.message, workId);
+    return send(res, 201, result);
+  }
+  if (url.pathname === '/api/chat-sidebar' || url.pathname === '/api/workstreams/fork') {
+    const n = issueNo(b.issue);
+    if (!n) return fail(res, 400, 'bad-issue', '이슈 번호가 올바르지 않습니다.');
+    if (url.pathname === '/api/workstreams/fork') {
+      const name = (await readSidebar()).chats[sidebarKey(repo, n, workId)]?.name;
+      return send(res, 201, await forkWorkstream(repo, await fetchIssue(repo, n), workId, name));
+    }
+    if (b.action === 'archive' || b.action === 'delete') await assertChatIdle(repo, n, workId);
+    return send(res, 200, await changeSidebar(sidebarKey(repo, n, workId), b.action, b));
+  }
+  if (url.pathname === '/api/workstreams/rename') {
+    const n = issueNo(b.issue);
+    if (!n) return fail(res, 400, 'bad-issue', '이슈 번호가 올바르지 않습니다.');
+    return send(res, 200, await renameWorkstream(repo, n, workId, b.name));
+  }
   if (url.pathname === '/api/check' || url.pathname === '/api/confirm') {
     const n = issueNo(b.issue);
     if (!n) return fail(res, 400, 'bad-issue', '이슈 번호가 올바르지 않습니다.');
-    if (url.pathname === '/api/check') await setCheck(repo, n, String(b.text ?? ''), b.done);
-    else await confirm(repo, n);
+    if (url.pathname === '/api/check') await setCheck(repo, n, String(b.text ?? ''), b.done, workId);
+    else await confirm(repo, n, workId);
     return send(res, 200, { ok: true });
   }
   if (url.pathname === '/api/folder') return send(res, 200, { folder: await setFolder(repo, b.folder) });
+  const retest = /^\/api\/runs\/([\w-]+)\/tests$/.exec(url.pathname);
+  if (retest) {
+    const n = issueNo(b.issue);
+    if (!n) return fail(res, 400, 'bad-issue', '이슈 번호가 올바르지 않습니다.');
+    return send(res, 202, await rerunWorkTests(repo, n, workId, retest[1]));
+  }
+  const retry = /^\/api\/runs\/([\w-]+)\/retry-in-codex$/.exec(url.pathname);
+  if (retry) {
+    const n = issueNo(b.issue);
+    if (!n || typeof b.snapshot !== 'string' || !/^[a-f0-9]{64}$/.test(b.snapshot)) {
+      return fail(res, 400, 'bad-request', '이슈 번호와 확인한 작업 상태가 필요합니다.');
+    }
+    return send(res, 202, await retryInCodex(repo, await fetchIssue(repo, n), retry[1], b.snapshot, workId));
+  }
   if (url.pathname === '/api/runs') {
     const n = issueNo(b.issue);
     if (!n) return fail(res, 400, 'bad-issue', '이슈 번호가 올바르지 않습니다.');
-    const run = await startRun({ repo, issue: await fetchIssue(repo, n), kind: b.kind, model: b.model, effort: b.effort, reason: b.reason, text: b.text, planRunId: b.planRunId });
+    const followupApproval = b.kind === 'followup' && (b.verifyRunId !== undefined || b.workRunId !== undefined)
+      ? { verifyRunId: b.verifyRunId, workRunId: b.workRunId } : null;
+    if (followupApproval && ![b.verifyRunId, b.workRunId].every((id) => typeof id === 'string' && /^[\w-]+$/.test(id))) {
+      throw new AgentError('확인한 검증과 작업 실행 ID를 보내세요.');
+    }
+    const run = await startRun({ repo, issue: await fetchIssue(repo, n), kind: b.kind, provider: b.provider, model: b.model, effort: b.effort,
+      reason: followupApproval ? '검증 결과에서 사용자 승인한 미충족 기준을 보완' : b.reason, text: b.text, planRunId: b.planRunId, followupApproval, workId, firstPlan: b.firstPlan === true });
     return send(res, 202, run);
   }
   return fail(res, 404, 'not-found', 'not found');
@@ -64,20 +131,38 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/') return send(res, 200, await readFile(new URL('./public/index.html', import.meta.url), 'utf8'), 'text/html; charset=utf-8');
     const q = url.searchParams;
 
+    if (url.pathname === '/api/projects') {
+      const [saved, connected, profiles] = await Promise.all([readStore(catalog, []), connectedProjects(), testProfiles()]);
+      const names = [parseRepo(q.get('current')), parseRepo(DEFAULT_REPO), ...saved, ...connected].filter(Boolean);
+      const projects = [...new Map(names.map((name) => [name.toLowerCase(), name])).values()]
+        .map((repo) => ({ repo, profile: profiles[repo.toLowerCase()] ?? 'package', connected: connected.some((name) => name.toLowerCase() === repo.toLowerCase()) }));
+      return send(res, 200, { projects, testProfiles: TEST_PROFILES });
+    }
+    if (url.pathname === '/api/chat-sidebar') return send(res, 200, await readSidebar());
     if (url.pathname === '/api/sessions') return send(res, 200, await listSessions());
-    if (url.pathname === '/api/orchestrator') return send(res, 200, await getOrchestrator());
+    if (url.pathname === '/api/worktrees/cleanup') {
+      const repo = parseRepo(q.get('repo'));
+      if (!repo) return fail(res, 400, 'bad-repo', '저장소 형식이 올바르지 않습니다.');
+      return send(res, 200, await listWorktreeCleanup(repo, (await readSidebar()).chats));
+    }
+    if (url.pathname === '/api/providers') return send(res, 200, { providers: PROVIDERS });
+    if (url.pathname === '/api/orchestrator') {
+      const repo = parseRepo(q.get('repo') || DEFAULT_REPO);
+      if (!repo) return fail(res, 400, 'bad-repo', '저장소 형식이 올바르지 않습니다.');
+      return send(res, 200, await getOrchestrator(repo));
+    }
     if (url.pathname === '/api/work') { // 이슈별 저장 기록 + 연결된 로컬 폴더
       const repo = parseRepo(q.get('repo'));
       const n = issueNo(q.get('issue'));
       if (!repo || !n) return fail(res, 400, 'bad-request', 'repo와 issue가 필요합니다.');
-      return send(res, 200, { ...(await getWork(repo, n)), models: MODELS, efforts: EFFORTS });
+      return send(res, 200, { ...(await getWork(repo, n, workstreamId(q.get('workId')))), models: MODELS, efforts: EFFORTS, providers: PROVIDERS });
     }
     const run = /^\/api\/runs\/([\w-]+)$/.exec(url.pathname);
     if (run) {
       const repo = parseRepo(q.get('repo'));
       const n = issueNo(q.get('issue'));
       if (!repo || !n) return fail(res, 400, 'bad-request', 'repo와 issue가 필요합니다.');
-      return send(res, 200, await getRun(repo, n, run[1], q.get('log') === '1'));
+      return send(res, 200, await getRun(repo, n, run[1], q.get('log') === '1', workstreamId(q.get('workId'))));
     }
     if (url.pathname !== '/api/recommend' && url.pathname !== '/api/project') return fail(res, 404, 'not-found', 'not found');
 
@@ -91,7 +176,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/project') return send(res, 200, { ...(sample ? samples[sample].project : await fetchProject(repo)), sample: sample || null });
     const raw = sample ? structuredClone(samples[sample]) : await fetchRaw(repo);
-    if (!sample) raw.active = (await listSessions()).sessions.filter((s) => s.repo === repo && s.stage !== 'done').map((s) => s.number);
+    if (!sample) raw.active = (await listSessions()).sessions.filter((s) => s.repo === repo && s.stage !== 'done' && s.stage !== 'new').map((s) => s.number);
     send(res, 200, { ...recommend(raw, answers(q)), sample: sample || null, fetchedAt: new Date().toISOString() });
   } catch (e) {
     if (e instanceof GitHubError) return fail(res, 502, e.kind, e.message);
