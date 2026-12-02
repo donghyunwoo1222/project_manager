@@ -6,7 +6,7 @@ import { recommend } from './src/recommend.js';
 import { AgentError, MODELS, EFFORTS, PROVIDERS, connectedProjects, createWorkstream, startChat, renameWorkstream, forkWorkstream, assertChatIdle, listWorktreeCleanup, cleanupWorktree, rerunWorkTests, TEST_PROFILES, testProfiles, setTestProfile, retryInCodex, getWork, getRun, listSessions, setFolder, setCheck, confirm, startRun, stopRun, recoverOrphans, shutdown } from './src/agent.js';
 import { DATA, readJson as readStore, atomicWrite, serial } from './src/store.js';
 import { sidebarKey, readSidebar, changeSidebar } from './src/chat-sidebar.js';
-import { getOrchestrator, sendMessage, decideIntent } from './src/orchestrator.js';
+import { getOrchestrator, sendMessage, decideIntent, decideFeedback, setFeedbackEnabled, processFeedback, stopOrchestrator } from './src/orchestrator.js';
 
 const PORT = process.env.PORT ?? 4177;
 const DEFAULT_REPO = process.env.WORKPLACE_REPO ?? 'donghyunwoo1222/project_manager';
@@ -58,6 +58,9 @@ async function post(req, res, url) {
     return send(res, 201, { repo: project.repo });
   }
   if (url.pathname === '/api/orchestrator/messages') return send(res, 200, await sendMessage({ repo, text: b.text }));
+  if (url.pathname === '/api/orchestrator/feedback-settings') return send(res, 200, await setFeedbackEnabled(repo, b.enabled));
+  const feedback = /^\/api\/orchestrator\/feedback\/([a-f0-9-]{36})\/(approve|reject)$/.exec(url.pathname);
+  if (feedback) return send(res, 200, await decideFeedback(repo, feedback[1], feedback[2]));
   const workId = workstreamId(b.workId);
   if (url.pathname === '/api/workstreams') {
     const n = issueNo(b.issue);
@@ -186,8 +189,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 server.listen(PORT, '127.0.0.1', () => console.log(`Workplace: http://localhost:${PORT}`));
+const feedbackTimer = setInterval(processFeedback, 4000).unref();
 
 // 끌 때: 띄워 둔 claude를 모두 종료하고 그 실행을 '중지됨'으로 저장한다
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK']) {
-  process.once(sig, async () => { await shutdown().catch(() => {}); process.exit(0); });
+  process.once(sig, async () => {
+    clearInterval(feedbackTimer);
+    stopOrchestrator();
+    await shutdown().catch(() => {});
+    process.exit(0);
+  });
 }
