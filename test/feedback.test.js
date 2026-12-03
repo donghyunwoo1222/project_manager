@@ -13,7 +13,7 @@ import os from 'node:os';
 const root = await mkdtemp(path.join(os.tmpdir(), 'wp-feedback-'));
 process.env.WORKPLACE_DATA = path.join(root, 'data');
 const { setFolder, getWork, retryInCodex } = await import('../src/agent.js');
-const { getOrchestrator, processFeedback, setFeedbackEnabled, decideFeedback } = await import('../src/orchestrator.js');
+const { getOrchestrator, getChatFeedback, processFeedback, setFeedbackEnabled, decideFeedback } = await import('../src/orchestrator.js');
 const { reviewSnapshot } = await import('../src/review-snapshot.js');
 
 test('자동 보고와 지시는 같은 이슈의 각 채팅에 연결되고 승인된 최신 지시만 한 번 실행된다', async (t) => {
@@ -105,6 +105,10 @@ test('자동 보고와 지시는 같은 이슈의 각 채팅에 연결되고 승
   assert.equal(a.proposal.action, 'followup');
   assert.ok(a.overlap.includes('shared.txt'));
   assert.notEqual(a.proposal.id, b.proposal.id);
+  assert.equal((await getChatFeedback(repo, issue.number, left))?.proposal.id, a.proposal.id);
+  assert.equal((await getChatFeedback(repo, issue.number, right))?.proposal.id, b.proposal.id);
+  assert.equal(await getChatFeedback(repo, issue.number), null);
+  assert.equal(await getChatFeedback('fixture/other', issue.number, left), null);
   await assert.rejects(decideFeedback('fixture/other-project', a.proposal.id, 'approve'), (error) => error.status === 404);
   assert.ok(modelCalls.some(({ prompt }) => prompt.includes('결과 ' + left) && !prompt.includes('결과 ' + right)));
 

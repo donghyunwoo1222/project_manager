@@ -139,6 +139,13 @@ input[type=text], input:not([type]), textarea, select { padding: 7px 10px; borde
 .chat-rename { margin-inline-start: auto; }
 .chat-dialog::backdrop { background: #0006; }
 .chat-dialog { max-width: calc(100vw - 24px); background: var(--panel); color: var(--text); border: 1px solid var(--field); border-radius: 12px; }
+.issue-chats { width: min(30rem, calc(100vw - 24px)); max-height: 85dvh; overflow: auto; }
+.issue-chats ul { padding: 0; list-style: none; }
+.issue-chats .item { min-height: 44px; margin-block: 4px; background: var(--bg); overflow-wrap: anywhere; }
+.chat-next { max-width: var(--content); margin: 0 auto 8px; }
+.chat-next .actions { margin-block: 4px; }
+.chat-next .card-sys { margin-bottom: 8px; }
+.chat-next summary, .chat-next code { overflow-wrap: anywhere; }
 .chat-dialog h2 { margin-top: 0; font-size: 18px; }
 .chat-dialog input { display: block; width: min(340px, 72vw); margin: 4px 0 12px; }
 .chat-row { display: flex; align-items: center; gap: 4px; }
@@ -521,14 +528,9 @@ function openChatMenu(item, anchor, point) {
 function groups() {
   const g = { todo: [], doing: [], merged: [] };
   const have = new Set(S.sessions.map((s) => keyOf(s.repo, s.number)));
-  const main = new Set(S.sessions.filter((s) => !s.workId).map((s) => keyOf(s.repo, s.number)));
+
   for (const s of S.sessions) {
     const sub = [s.stage === 'manual-check' && s.manualPending ? `직접 확인 ${s.manualPending}개 남음` : null, s.prError ? 'PR 상태 확인 실패' : null, s.warning ? '기록 저장 실패' : null, s.live ? `지금: ${s.live}` : null].filter(Boolean);
-    const issueKey = keyOf(s.repo, s.number);
-    if (!main.has(issueKey) && s.workId) {
-      main.add(issueKey);
-      g.doing.push({ repo: s.repo, number: s.number, title: s.title, chatTitle: '기본 작업', url: s.url, status: 'new', sub: [] });
-    }
     (s.stage === 'done' ? g.merged : g.doing).push({ repo: s.repo, number: s.number, workId: s.workId, title: s.title,
       chatTitle: s.workName || s.title, url: s.url, badge: [s.label, STAGE_CLASS[s.stage]], attn: s.attention,
       status: s.stage, at: s.updatedAt, sub });
@@ -579,7 +581,7 @@ function itemEl(it) {
     h('span', { class: 's' }, it.badge?.[0] ? h('span', { class: `badge ${it.badge[1]}` }, it.badge[0]) : null, it.pick ? h('span', { class: 'badge' }, '추천') : null,
       h('span', {}, `${it.repo.split('/')[1]} #${it.number}`)),
     it.sub?.length ? h('span', { class: 's' }, it.sub.join(' · ')) : null);
-  b.addEventListener('click', () => openIssue(it));
+  b.addEventListener('click', () => openIssueChats(it));
   return b;
 }
 
@@ -773,6 +775,38 @@ const REPORT_STATE = { proposed: '승인 대기', rejected: '거부함', claimed
   stale: '다시 검토 필요', interrupted: '서버 재시작으로 승인 중단', informational: '참고 제안', error: '처리 오류',
   'generation-error': '제안을 만들지 못함', 'generation-retry': '제안 다시 요청 중' };
 
+
+function feedbackControls(report) {
+  const o = S.orch;
+  const proposal = report.proposal;
+  const actions = proposal?.status === 'proposed' ? ['approve', 'reject'] : proposal?.status === 'generation-error' ? ['retry'] : [];
+  return actions.map((action) => {
+    const button = h('button', { type: 'button', 'data-k': 'feedback:' + report.id + ':' + action,
+      ...(action === 'approve' ? { class: 'primary' } : {}) },
+      action === 'approve' ? '승인하고 실행' : action === 'retry' ? '제안 다시 요청' : '거부');
+    button.disabled = !!o.feedbackDecision;
+    button.addEventListener('click', async () => {
+      if (o.feedbackDecision) return;
+      const view = W;
+      o.feedbackDecision = proposal.id;
+      button.disabled = true;
+      try {
+        await api.post('/api/orchestrator/feedback/' + proposal.id + '/' + action, { repo: report.repo });
+        say(action === 'approve' ? '원래 작업 채팅에서 후속 실행을 시작했습니다.' : action === 'retry' ? '제안을 다시 요청했습니다.' : '제안을 거부했습니다.');
+        if (view && view === W && action === 'approve') await reload();
+      } catch (error) { toast(error.message); }
+      finally {
+        o.feedbackDecision = null;
+        button.disabled = false;
+        if (W) void loadChatFeedback(W);
+        else void loadOrch();
+        void loadSessions();
+      }
+    });
+    return button;
+  });
+}
+
 function feedbackBoard() {
   const o = S.orch;
   const toggle = h('input', { type: 'checkbox', 'data-k': 'feedback-toggle', 'aria-describedby': 'feedback-help' });
@@ -790,21 +824,7 @@ function feedbackBoard() {
     const open = h('button', { type: 'button', 'data-k': `feedback-open:${key}` }, '원본 작업 채팅');
     open.addEventListener('click', () => openIssue({ repo: report.repo, number: report.issue, workId: report.workId,
       title: report.title, url: `https://github.com/${report.repo}/issues/${report.issue}`, sub: [] }));
-    const controls = (proposal?.status === 'proposed' ? ['approve', 'reject'] : proposal?.status === 'generation-error' ? ['retry'] : []).map((action) => {
-      const button = h('button', { type: 'button', 'data-k': `feedback:${key}:${action}`,
-        ...(action === 'approve' ? { class: 'primary' } : {}) }, action === 'approve' ? '승인하고 실행' : action === 'retry' ? '제안 다시 요청' : '거부');
-      button.disabled = !!o.feedbackDecision;
-      button.addEventListener('click', async () => {
-        o.feedbackDecision = proposal.id;
-        renderWelcome();
-        try {
-          await api.post(`/api/orchestrator/feedback/${proposal.id}/${action}`, { repo: report.repo });
-          say(action === 'approve' ? '원래 작업 채팅에서 후속 실행을 시작했습니다.' : action === 'retry' ? '제안을 다시 요청했습니다.' : '제안을 거부했습니다.');
-        } catch (error) { toast(error.message); }
-        finally { o.feedbackDecision = null; await Promise.all([loadOrch(), loadSessions()]); }
-      });
-      return button;
-    });
+    const controls = feedbackControls(report);
     const verified = report.verified;
     const prior = document.querySelector(`[data-feedback-report="${CSS.escape(key)}"]`);
     const details = h('details', { 'data-feedback-report': key, 'data-feedback-status': proposal?.status ?? '' },
@@ -961,7 +981,7 @@ function renderRec() {
     open.addEventListener('click', () => {
       S.rec = null;
       renderRec();
-      openIssue(groups().todo.find((i) => i.number === p.number) ?? { repo: d.repo, number: p.number, title: p.title, url: p.url, q: p, pick: true, badge: QSTATE[p.state] ?? ['', ''], sub: [] });
+      openIssueChats(groups().todo.find((i) => i.number === p.number) ?? { repo: d.repo, number: p.number, title: p.title, url: p.url, q: p, pick: true, badge: QSTATE[p.state] ?? ['', ''], sub: [] });
     });
     kids.push(h('div', {}, h('span', { class: `badge ${p.state === 'ready' ? 'ready' : 'blocked'}` }, p.state === 'ready' ? '지금 시작 가능' : '지금은 시작할 수 없음')),
       h('b', {}, link(p.url, `#${p.number} ${p.title}`)),
@@ -1080,7 +1100,7 @@ function renderProjects() {
         const rows = items.slice(0, 5).map((item) => {
           const button = h('button', { class: 'item', type: 'button' }, `#${item.number} ${item.title}`,
             h('span', { class: 'muted' }, ` · ${QSTATE[item.state][0]}`));
-          button.addEventListener('click', () => openIssue({ ...item, repo }));
+          button.addEventListener('click', () => openIssueChats({ ...item, repo }));
           return h('li', {}, button);
         });
         queueBody.replaceChildren(rows.length ? h('ul', {}, rows) : h('p', {}, '표시할 이슈가 없습니다.'));
@@ -1132,9 +1152,9 @@ async function openProjects() {
   renderProjects();
 }
 
-function openChatDraft() {
+function openChatDraft(issue) {
   if (sample) return;
-  const it = W && { repo: W.repo, number: W.issue.number, title: W.issue.title, url: W.issue.url };
+  const it = issue ?? (W && { repo: W.repo, number: W.issue.number, title: W.issue.title, url: W.issue.url });
   S.newChat = { id: crypto.randomUUID(), issue: it, issueNumber: it?.number, cfg: W?.cfg, providers: W?.data?.providers, text: '' };
   S.projectsOpen = false;
   W = null;
@@ -1173,8 +1193,16 @@ function renderChatDraft() {
   if (picker) {
     picker.value = draft.issueNumber ?? '';
     picker.disabled = !!draft.request;
-    picker.addEventListener('change', () => { draft.issueNumber = Number(picker.value); });
+    picker.addEventListener('change', () => { draft.issueNumber = Number(picker.value); showExisting(); });
   }
+  const existing = h('button', { type: 'button', 'data-k': 'draft-existing-chats' }, '기존 작업 채팅 보기');
+  function showExisting() {
+    const issue = draft.issue ?? candidates.get(draft.issueNumber);
+    existing.hidden = draft.submitting || !!draft.request || !issue || !S.sessions.some((chat) =>
+      chat.number === issue.number && chat.repo.toLowerCase() === issue.repo.toLowerCase());
+  }
+  showExisting();
+  existing.addEventListener('click', () => openIssueChats(draft.issue ?? candidates.get(draft.issueNumber), true));
   const initialProvider = draft.cfg?.provider ?? 'claude';
   const providers = draft.providers ?? { [initialProvider]: { label: initialProvider === 'codex' ? 'Codex' : 'Claude Code' } };
   const engine = h('select', { 'aria-label': '실행 에이전트', 'data-k': 'draft-provider' }, Object.entries(providers).map(([id, config]) =>
@@ -1228,7 +1256,7 @@ function renderChatDraft() {
     h('div', { class: 'thread chat-draft' }, h('div', { class: 'wrap' },
       draft.issue ? h('p', { class: 'muted' }, link(draft.issue.url, `#${draft.issue.number} ${draft.issue.title}`))
         : h('label', { for: 'new-chat-issue' }, 'GitHub 이슈', picker),
-      h('p', { class: 'muted' }, picker && !candidates.size
+      existing, h('p', { class: 'muted' }, picker && !candidates.size
         ? (todo ? '선택할 이슈가 없습니다. 해야 할 일 목록을 새로고침하세요.' : 'GitHub 이슈를 불러오는 중입니다.')
         : '첫 메시지에 이번 작업 범위를 적으면 계획을 시작합니다.'))),
     composer);
@@ -1265,6 +1293,49 @@ function closeChat() {
   (k && document.querySelector(`[data-k="${CSS.escape(k)}"]`) || $('go')).focus({ preventScroll: true });
 }
 
+function openIssueChats(it, choose = false) {
+  if (sample) return openIssue(it);
+  const chats = S.sessions.filter((s) => s.number === it.number && s.repo.toLowerCase() === it.repo.toLowerCase());
+  if (!choose && !chats.length) return openIssue(it);
+  if (!choose && chats.length === 1 && !sidebarPrefs(chats[0]).visibility) return openIssue(chats[0]);
+
+  const trigger = document.activeElement;
+  const previous = $('issue-chats-dialog');
+  if (previous) { previous.close(); previous.remove(); }
+  const dialog = h('dialog', { id: 'issue-chats-dialog', class: 'chat-dialog issue-chats', 'aria-labelledby': 'issue-chats-title' },
+    h('h2', { id: 'issue-chats-title' }, '#' + it.number + ' 작업 채팅'), h('p', { class: 'muted' }, it.title));
+  const entries = sortedSidebarChats(chats).map((chat) => {
+    const pref = sidebarPrefs(chat);
+    const name = pref.name ?? chat.workName ?? '기본 작업';
+    const time = chat.updatedAt ? new Date(chat.updatedAt).toLocaleString('ko-KR', { dateStyle: 'short', timeStyle: 'short' }) : '';
+    const status = [chat.label, pref.visibility === 'deleted' ? '휴지통' : pref.visibility === 'archived' ? '보관됨' : '', time].filter(Boolean).join(' · ');
+    const button = h('button', { type: 'button', class: 'item' }, h('span', { class: 't' }, name),
+      h('span', { class: 's' }, status, pref.visibility ? ' · 복원하고 열기' : ''));
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        if (pref.visibility) await setChatPreference(chat, 'restore');
+        dialog.close();
+        await openIssue({ ...chat, url: chat.url ?? it.url });
+      } catch (error) { toast(error.message); }
+      finally { button.disabled = false; }
+    });
+    return h('li', {}, button);
+  });
+  const cancel = h('button', { type: 'button', autofocus: '' }, '닫기');
+  cancel.addEventListener('click', () => dialog.close());
+  const create = h('button', { type: 'button' }, '+ 새 작업 채팅');
+  create.addEventListener('click', () => { dialog.close(); openChatDraft(it); });
+  dialog.append(entries.length ? h('ul', {}, entries) : h('p', {}, '이 이슈에 기존 작업 채팅이 없습니다.'),
+    h('div', { class: 'actions' }, cancel, create));
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (trigger?.isConnected && document.activeElement === document.body) trigger.focus({ preventScroll: true });
+  });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 async function openIssue(it, options = {}) {
   S.newChat = null;
   const fromK = document.activeElement?.closest?.('[data-k]')?.dataset.k; // 닫을 때 포커스를 돌려줄 곳
@@ -1287,6 +1358,7 @@ async function openIssue(it, options = {}) {
   const t = $('main').querySelector('.chat-head h1'); // 화면이 바뀌면 포커스도 새 화면의 제목으로
   if (t) { t.tabIndex = -1; t.focus({ preventScroll: true }); }
   say(`${w.issue.title} 채팅을 열었습니다`);
+  void loadChatFeedback(w);
 }
 
 const workAddress = (view = W) => ({ repo: view.repo, issue: view.issue.number, ...(view.workId ? { workId: view.workId } : {}) });
@@ -1305,6 +1377,82 @@ const runStatusLabel = (run) => run.outcome === 'needs-review' ? '변경 확인 
   : run.mode === 'acceptEdits' && run.status === 'done' ? '응답 종료' : STATUS[run.status];
 const isRunning = () => W.data.runs.some((r) => r.status === 'running' || r.verification?.status === 'running');
 
+async function loadChatFeedback(view) {
+  if (sample || W !== view || !view?.data || view.feedbackLoading || view.data.merged) return;
+  if (!view.data.runs.some((run) => run.kind === 'verify')) return;
+  view.feedbackLoading = true;
+  try {
+    const { report } = await api.get('/api/orchestrator?' + wq(view));
+    if (W !== view || (!view.feedbackError && JSON.stringify(view.feedback) === JSON.stringify(report))) return;
+    view.feedbackError = '';
+    view.feedback = report;
+    keepFocus(renderChatNext);
+  } catch (error) {
+    if (W === view && !view.feedbackError) {
+      view.feedbackError = error.message;
+      keepFocus(renderChatNext);
+    }
+  } finally { view.feedbackLoading = false; }
+}
+
+function renderChatNext() {
+  const box = $('chat-next');
+  if (!box) return;
+  const view = W;
+  const d = view.data;
+  const result = d.runs.findLast((run) => run.kind === 'implement' || (run.kind === 'followup' && run.mode === 'acceptEdits'));
+  const report = view.feedback?.id === result?.id ? view.feedback : null;
+  const proposal = report?.proposal;
+  const verification = d.runs.findLast((run) => run.kind === 'verify');
+  const inProgress = isRunning();
+  const open = box.querySelector('details')?.open;
+  const nodes = [];
+  if (inProgress) nodes.push(h('p', { class: 'muted' }, d.summary?.label || '작업 실행 중'));
+  else if (!sample && !d.merged && !d.confirmed && d.folder && result?.status === 'done' && d.worktree) {
+    if (['proposed', 'generation-error', 'generation-retry', 'informational'].includes(proposal?.status)) {
+      const detail = h('details', { class: 'card-sys', 'data-k': 'chat-next-proposal' },
+        h('summary', {}, proposal.status === 'proposed' ? '오케스트레이터의 다음 지시 확인' : REPORT_STATE[proposal.status]),
+        proposal.otherIssue ? h('p', {}, '#' + proposal.otherIssue + ' 우선 검토') : null,
+        proposal.reason ? h('p', {}, proposal.reason) : null,
+        proposal.prompt ? h('p', { class: 'text', style: 'white-space:pre-wrap' }, proposal.prompt) : null,
+        proposal.error ? h('p', { class: 'err-text' }, proposal.error) : null,
+        report.cwd ? h('p', { class: 'muted' }, '작업 폴더 ', h('code', {}, report.cwd)) : null,
+        h('div', { class: 'actions' }, ...feedbackControls(report)));
+      detail.open = !!open;
+      nodes.push(detail);
+    } else if (d.summary?.stage === 'manual-check') {
+      const reviewReady = verification?.status === 'done' && verification.workRunId === result.id && verification.verdict;
+      const redo = proposal?.status === 'stale' || result.verification?.status === 'stale';
+      const button = h('button', { type: 'button', 'data-k': 'chat-next-action', class: 'primary' },
+        redo ? '검증 근거 다시 확인' : reviewReady ? '검증 결과와 직접 확인 보기' : '결과 검증하기');
+      button.addEventListener('click', () => {
+        if (!redo && !reviewReady) { void startChatVerification(view, button); return; }
+        $('work-review-title')?.focus();
+      });
+      nodes.push(h('div', { class: 'actions' }, button));
+    }
+  }
+  if (view.feedbackError && !report) nodes.push(h('p', { class: 'muted' }, '오케스트레이터 제안을 불러오지 못했습니다.'));
+  box.replaceChildren(...nodes);
+}
+
+async function startChatVerification(view, button) {
+  button.disabled = true;
+  try {
+    const provider = view.cfg?.provider ?? 'claude';
+    const model = view.cfg?.model ?? 'sonnet';
+    const run = await api.post('/api/runs', { ...workAddress(view), kind: 'verify', provider, model, effort: 'medium',
+      reason: '별도 읽기 전용 세션에서 구현 결과를 완료 기준과 비교합니다.' });
+    if (W !== view) return;
+    view.data.runs.push(run);
+    view.data.summary = { ...view.data.summary, stage: 'running', label: '검증 실행 중' };
+    renderChat();
+    void loadSessions();
+    say('검증을 시작했습니다.');
+  } catch (error) { toast(error.message); }
+  finally { button.disabled = false; }
+}
+
 function renderChat() { keepFocus(renderChatInner); }
 function renderChatInner() {
   const d = W.data;
@@ -1313,12 +1461,15 @@ function renderChatInner() {
   back.addEventListener('click', closeChat);
   const badge = sm && sm.stage !== 'new' ? h('span', { class: `badge ${STAGE_CLASS[sm.stage]}` }, sm.label) : W.meta.badge?.[0] ? h('span', { class: `badge ${W.meta.badge[1]}` }, W.meta.badge[0]) : null;
   const newChat = h('button', { type: 'button', class: 'new-chat-mobile', 'aria-label': '새 작업 채팅', title: '새 작업 채팅' }, '+');
-  newChat.addEventListener('click', openChatDraft);
+  newChat.addEventListener('click', () => openChatDraft());
+  const chats = h('button', { type: 'button', 'data-k': 'issue-chats' }, '이슈의 작업 채팅');
+  const item = { repo: W.repo, ...W.issue };
+  chats.addEventListener('click', () => openIssueChats(item, true));
   $('main').replaceChildren(
     h('div', { class: 'chat-head' }, back, h('div', {},
       h('h1', {}, sidebarPrefs(W.meta).name ?? d.workName ?? W.issue.title),
       h('div', { class: 'chat-meta-line muted' }, badge, h('span', {}, W.repo),
-        link(W.issue.url, `#${W.issue.number}`), d.branch ? h('span', {}, `브랜치 ${d.branch}`) : null)), W.workId ? renameChatControl(W) : null, sample ? null : newChat),
+        link(W.issue.url, `#${W.issue.number}`), d.branch ? h('span', {}, `브랜치 ${d.branch}`) : null)), W.workId ? renameChatControl(W) : null, sample ? null : chats, sample ? null : newChat),
     h('div', { class: 'thread', id: 'thread' }), h('div', { class: 'composer', id: 'composer' }));
   renderThread();
   renderComposer();
@@ -1357,14 +1508,7 @@ function checkCard() {
   const lastVerify = [...d.runs].reverse().find((r) => r.kind === 'verify');
   const vb = h('button', { type: 'button', 'data-k': 'verify' }, lastVerify?.status === 'done' ? '다시 검증하기' : '결과 검증하기');
   vb.disabled = running || lastWork?.verification?.status === 'running';
-  vb.addEventListener('click', () => {
-    const provider = W.cfg?.provider ?? 'claude';
-    const model = W.cfg?.model ?? 'sonnet';
-    api.post('/api/runs', { repo: W.repo, issue: W.issue.number, kind: 'verify', workId: view.workId, provider, model, effort: 'medium',
-      reason: `검증은 구현자와 다른 세션이 코드와 diff를 읽고 완료 기준과 비교하는 읽기 전용 판단이라, 구현보다 낮은 추론 수준(medium)으로도 충분해 ${model}로 진행` })
-      .then((r) => { if (W !== view) return; view.data.runs.push(r); renderChat(); loadSessions(); say('검증을 시작했습니다'); })
-      .catch((e) => toast(`검증을 시작하지 못했습니다: ${e.message}`));
-  });
+  vb.addEventListener('click', () => startChatVerification(view, vb));
   const testButton = h('button', { type: 'button', 'data-k': 'rerun-tests' }, '서버 테스트 다시 실행');
   testButton.disabled = running || !lastWork || !d.worktree;
   testButton.addEventListener('click', async () => {
@@ -1400,7 +1544,7 @@ function checkCard() {
   done.addEventListener('click', () => api.post('/api/confirm', { repo: W.repo, issue: W.issue.number, workId: W.workId }).then(reload).catch((e) => { msgEl.textContent = e.message; }));
   const waitingMerge = d.summary.stage === 'merge-wait';
   return h('div', { class: 'card-sys warn' },
-    h('h2', {}, waitingMerge ? '머지 대기' : '직접 확인 대기'),
+    h('h2', { id: 'work-review-title', tabindex: '-1' }, waitingMerge ? '머지 대기' : '직접 확인 대기'),
     ...evidenceNodes,
     sens.length ? h('p', { class: 'err-text', role: 'alert' }, `실행 설정 파일이 바뀌었습니다: ${sens.join(', ')} — 에이전트가 실행하는 명령(npm test 등)에 영향을 줄 수 있으니, 머지 전에 이 파일들의 변경 내용(diff)을 먼저 직접 확인하세요.`) : null,
     h('h3', {}, '직접 확인할 항목'),
@@ -1588,6 +1732,7 @@ function renderComposer() {
   const running = isRunning();
   const hasPlan = !!d.plan;
   const impl = d.runs.some((r) => r.kind === 'implement');
+  const planReady = hasPlan && (d.summary?.stage === 'plan-ready' || (!d.summary && !impl));
   const providers = d.providers ?? { claude: { label: 'Claude Code', models: d.models, efforts: d.efforts } };
   const c = (W.cfg ??= { provider: 'claude', model: 'sonnet', effort: 'medium', reason: '', dirty: false });
   if (!c.picked && c.provider === 'claude') { // 오케스트레이터가 이 이슈에 추천한 모델·추론 수준을 따른다(사람이 직접 바꾸면 그 선택을 유지)
@@ -1630,8 +1775,8 @@ function renderComposer() {
   };
   const err = h('p', { class: 'err-text', role: 'alert' }, view.startupError ?? '');
   ta.addEventListener('keydown', (e) => { if (isSend(e)) { e.preventDefault(); if (!off) main.click(); } });
-  const main = !hasPlan ? send('계획 만들기', 'plan', true) : send('보내기', 'followup', false, true);
-  const chips = hasPlan && !impl ? h('div', { class: 'chips' }, send('이 계획 승인하고 실행', 'implement', true), send('의견 반영해 계획 다시', 'plan', false)) : null;
+  const main = !hasPlan ? send('계획 만들기', 'plan', true) : planReady ? send('계획 수정 요청', 'plan', false, true) : send('보내기', 'followup', false, true);
+  const chips = planReady ? h('div', { class: 'chips' }, send('이 계획 승인하고 실행', 'implement', true)) : null;
 
   const effortNames = { low: '낮음', medium: '보통', high: '높음', xhigh: '매우 높음', max: '최대' };
   const providerName = h('span');
@@ -1688,8 +1833,9 @@ function renderComposer() {
     h('details', { class: 'reason' }, h('summary', {}, '선택 이유'),
       h('label', { class: 'sr-only', for: 'reasonIn' }, '선택 이유'), reasonIn));
   // 막혀 있는 이유는 placeholder뿐 아니라 눈에 보이는 글로도 알려준다. Enter 전송 안내도 보인다.
-  box.replaceChildren(...[chips, off ? h('p', { class: 'muted' }, ph) : null,
+  box.replaceChildren(...[chips, h('div', { class: 'chat-next', id: 'chat-next' }), off ? h('p', { class: 'muted' }, ph) : null,
     h('div', { class: 'in' }, ta, h('div', { class: 'row' }, trigger, settings, h('div', { class: 'sendbox' }, off ? null : h('span', { class: 'muted' }, 'Enter로 보내기 · Shift+Enter 줄바꿈'), main))), err].filter(Boolean));
+  renderChatNext();
 }
 
 // 실행 중인 이슈만 1.5초마다 갱신. 끝나면 화면 전체를 다시 그린다.
@@ -1715,6 +1861,7 @@ setInterval(async () => {
       });
     } else {
       renderChat(); loadSessions(); loadTodo();
+      void loadChatFeedback(w);
       const last = d.runs.at(-1);
       if (last) say(`${KIND[last.kind]} 실행이 ${runStatusLabel(last)} 상태가 되었습니다`); // 끝났다는 것을 스크린리더에도 알린다
     }
@@ -1723,14 +1870,15 @@ setInterval(async () => {
 setInterval(loadSessions, 3000);
 setInterval(async () => {
   const o = S.orch;
-  if (sample || document.hidden || W || S.newChat || S.projectsOpen || o.busy || o.deciding || o.feedbackUpdating || o.feedbackDecision || o.polling) return;
+  if (sample || document.hidden || S.newChat || S.projectsOpen || o.busy || o.deciding || o.feedbackUpdating || o.feedbackDecision || o.polling) return;
+  if (W) { await loadChatFeedback(W); return; }
   o.polling = true;
   try { await loadOrch({ poll: true }); }
   finally { o.polling = false; }
 }, 5000);
 
 // ================= 설정 =================
-$('newWorkChat').addEventListener('click', openChatDraft);
+$('newWorkChat').addEventListener('click', () => openChatDraft());
 $('go').addEventListener('click', recommendNow);
 $('orchBtn').addEventListener('click', () => {
   openWelcome();

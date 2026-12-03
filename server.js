@@ -6,7 +6,7 @@ import { recommend } from './src/recommend.js';
 import { AgentError, MODELS, EFFORTS, PROVIDERS, connectedProjects, createWorkstream, startChat, renameWorkstream, forkWorkstream, assertChatIdle, listWorktreeCleanup, cleanupWorktree, rerunWorkTests, TEST_PROFILES, testProfiles, setTestProfile, retryInCodex, getWork, getRun, listSessions, setFolder, setCheck, confirm, startRun, stopRun, recoverOrphans, shutdown } from './src/agent.js';
 import { DATA, readJson as readStore, atomicWrite, serial } from './src/store.js';
 import { sidebarKey, readSidebar, changeSidebar } from './src/chat-sidebar.js';
-import { getOrchestrator, sendMessage, decideIntent, decideFeedback, setFeedbackEnabled, processFeedback, stopOrchestrator } from './src/orchestrator.js';
+import { getOrchestrator, getChatFeedback, sendMessage, decideIntent, decideFeedback, setFeedbackEnabled, processFeedback, stopOrchestrator } from './src/orchestrator.js';
 
 const PORT = process.env.PORT ?? 4177;
 const DEFAULT_REPO = process.env.WORKPLACE_REPO ?? 'donghyunwoo1222/project_manager';
@@ -152,6 +152,11 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/orchestrator') {
       const repo = parseRepo(q.get('repo') || DEFAULT_REPO);
       if (!repo) return fail(res, 400, 'bad-repo', '저장소 형식이 올바르지 않습니다.');
+      if (q.has('issue')) {
+        const issue = issueNo(q.get('issue'));
+        if (!issue) return fail(res, 400, 'bad-request', '이슈 번호가 올바르지 않습니다.');
+        return send(res, 200, { report: await getChatFeedback(repo, issue, workstreamId(q.get('workId'))) });
+      }
       return send(res, 200, await getOrchestrator(repo));
     }
     if (url.pathname === '/api/work') { // 이슈별 저장 기록 + 연결된 로컬 폴더

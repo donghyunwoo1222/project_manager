@@ -205,11 +205,17 @@ export async function setFeedbackEnabled(repo, enabled) {
   });
 }
 
-async function feedbackView(repo, state) {
+export async function getChatFeedback(repo, issue, workId) {
+  const [report] = await feedbackView(repo, await read(), { issue, workId });
+  return report ?? null;
+}
+
+async function feedbackView(repo, state, chat) {
   const reports = await workReports(repo);
   const { chats } = await readSidebar();
   const proposals = Object.values(state.feedback ?? {}).filter((item) => item.repo.toLowerCase() === repo.toLowerCase());
-  return reports.slice(0, 30).map(({ testStamp, ...report }) => {
+  const shown = chat ? reports.filter((report) => report.current && report.issue === chat.issue && report.workId === chat.workId) : reports.slice(0, 30);
+  return shown.map(({ testStamp, ...report }) => {
     const proposal = proposals.findLast((item) => item.workRunId === report.id);
     const related = proposal && (reports.find((r) => r.retryOf === proposal.runId && r.feedbackId === proposal.id && r.retryOf)
       ?? reports.find((r) => r.feedbackId === proposal.id));
